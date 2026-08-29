@@ -21345,9 +21345,7 @@ function execFileNoThrow(file2, args, options = {}) {
     const timer = options.timeout ? setTimeout(() => {
       timedOut = true;
       child.kill("SIGTERM");
-      if (options.resolveOnExit) {
-        settle(124);
-      }
+      settle(124);
     }, options.timeout) : null;
     child.stdout?.on("data", (chunk) => {
       stdout += String(chunk);
@@ -21430,7 +21428,10 @@ async function tmuxLoadBuffer(text) {
   const { code } = await execFileNoThrow("tmux", args, {
     input: text,
     useCwd: false,
-    timeout: 2e3
+    timeout: 2e3,
+    // tmux may daemonize a server while retaining the inherited stdio pipes;
+    // only the child exit code is needed for this call site.
+    resolveOnExit: true
   });
   return code === 0;
 }
@@ -22000,16 +22001,17 @@ function createTokenizer(options) {
   let currentBuffer = "";
   let lastFlushedBuffer = "";
   const x10Mouse = options?.x10Mouse ?? false;
+  const legacyAltEnter = options?.legacyAltEnter ?? false;
   return {
     feed(input) {
       lastFlushedBuffer = "";
-      const result = tokenize(input, currentState, currentBuffer, false, x10Mouse);
+      const result = tokenize(input, currentState, currentBuffer, false, x10Mouse, legacyAltEnter);
       currentState = result.state.state;
       currentBuffer = result.state.buffer;
       return result.tokens;
     },
     flush() {
-      const result = tokenize("", currentState, currentBuffer, true, x10Mouse);
+      const result = tokenize("", currentState, currentBuffer, true, x10Mouse, legacyAltEnter);
       currentState = result.state.state;
       currentBuffer = result.state.buffer;
       if (currentBuffer && currentBuffer === lastFlushedBuffer) {
@@ -22031,7 +22033,7 @@ function createTokenizer(options) {
     }
   };
 }
-function tokenize(input, initialState2, initialBuffer, flush, x10Mouse) {
+function tokenize(input, initialState2, initialBuffer, flush, x10Mouse, legacyAltEnter) {
   const tokens = [];
   const result = {
     state: initialState2,
@@ -22086,6 +22088,9 @@ function tokenize(input, initialState2, initialBuffer, flush, x10Mouse) {
         } else if (code === 79) {
           result.state = "ss3";
           i++;
+        } else if (legacyAltEnter && (code === C0.CR || code === C0.LF)) {
+          i++;
+          emitSequence(data.slice(seqStart, i));
         } else if (isCSIIntermediate(code)) {
           result.state = "escapeIntermediate";
           i++;
@@ -24044,6 +24049,684 @@ var init_cache_eviction = __esm({
     init_line_width_cache();
     init_stringWidth();
     init_wrap_text();
+  }
+});
+
+// ../node_modules/chalk/source/vendor/ansi-styles/index.js
+function assembleStyles2() {
+  const codes = /* @__PURE__ */ new Map();
+  for (const [groupName, group] of Object.entries(styles2)) {
+    for (const [styleName, style] of Object.entries(group)) {
+      styles2[styleName] = {
+        open: `\x1B[${style[0]}m`,
+        close: `\x1B[${style[1]}m`
+      };
+      group[styleName] = styles2[styleName];
+      codes.set(style[0], style[1]);
+    }
+    Object.defineProperty(styles2, groupName, {
+      value: group,
+      enumerable: false
+    });
+  }
+  Object.defineProperty(styles2, "codes", {
+    value: codes,
+    enumerable: false
+  });
+  styles2.color.close = "\x1B[39m";
+  styles2.bgColor.close = "\x1B[49m";
+  styles2.color.ansi = wrapAnsi162();
+  styles2.color.ansi256 = wrapAnsi2562();
+  styles2.color.ansi16m = wrapAnsi16m2();
+  styles2.bgColor.ansi = wrapAnsi162(ANSI_BACKGROUND_OFFSET2);
+  styles2.bgColor.ansi256 = wrapAnsi2562(ANSI_BACKGROUND_OFFSET2);
+  styles2.bgColor.ansi16m = wrapAnsi16m2(ANSI_BACKGROUND_OFFSET2);
+  Object.defineProperties(styles2, {
+    rgbToAnsi256: {
+      value(red, green, blue) {
+        if (red === green && green === blue) {
+          if (red < 8) {
+            return 16;
+          }
+          if (red > 248) {
+            return 231;
+          }
+          return Math.round((red - 8) / 247 * 24) + 232;
+        }
+        return 16 + 36 * Math.round(red / 255 * 5) + 6 * Math.round(green / 255 * 5) + Math.round(blue / 255 * 5);
+      },
+      enumerable: false
+    },
+    hexToRgb: {
+      value(hex2) {
+        const matches = /[a-f\d]{6}|[a-f\d]{3}/i.exec(hex2.toString(16));
+        if (!matches) {
+          return [0, 0, 0];
+        }
+        let [colorString] = matches;
+        if (colorString.length === 3) {
+          colorString = [...colorString].map((character) => character + character).join("");
+        }
+        const integer = Number.parseInt(colorString, 16);
+        return [
+          /* eslint-disable no-bitwise */
+          integer >> 16 & 255,
+          integer >> 8 & 255,
+          integer & 255
+          /* eslint-enable no-bitwise */
+        ];
+      },
+      enumerable: false
+    },
+    hexToAnsi256: {
+      value: (hex2) => styles2.rgbToAnsi256(...styles2.hexToRgb(hex2)),
+      enumerable: false
+    },
+    ansi256ToAnsi: {
+      value(code) {
+        if (code < 8) {
+          return 30 + code;
+        }
+        if (code < 16) {
+          return 90 + (code - 8);
+        }
+        let red;
+        let green;
+        let blue;
+        if (code >= 232) {
+          red = ((code - 232) * 10 + 8) / 255;
+          green = red;
+          blue = red;
+        } else {
+          code -= 16;
+          const remainder = code % 36;
+          red = Math.floor(code / 36) / 5;
+          green = Math.floor(remainder / 6) / 5;
+          blue = remainder % 6 / 5;
+        }
+        const value = Math.max(red, green, blue) * 2;
+        if (value === 0) {
+          return 30;
+        }
+        let result = 30 + (Math.round(blue) << 2 | Math.round(green) << 1 | Math.round(red));
+        if (value === 2) {
+          result += 60;
+        }
+        return result;
+      },
+      enumerable: false
+    },
+    rgbToAnsi: {
+      value: (red, green, blue) => styles2.ansi256ToAnsi(styles2.rgbToAnsi256(red, green, blue)),
+      enumerable: false
+    },
+    hexToAnsi: {
+      value: (hex2) => styles2.ansi256ToAnsi(styles2.hexToAnsi256(hex2)),
+      enumerable: false
+    }
+  });
+  return styles2;
+}
+var ANSI_BACKGROUND_OFFSET2, wrapAnsi162, wrapAnsi2562, wrapAnsi16m2, styles2, modifierNames2, foregroundColorNames2, backgroundColorNames2, colorNames2, ansiStyles2, ansi_styles_default2;
+var init_ansi_styles2 = __esm({
+  "../node_modules/chalk/source/vendor/ansi-styles/index.js"() {
+    ANSI_BACKGROUND_OFFSET2 = 10;
+    wrapAnsi162 = (offset = 0) => (code) => `\x1B[${code + offset}m`;
+    wrapAnsi2562 = (offset = 0) => (code) => `\x1B[${38 + offset};5;${code}m`;
+    wrapAnsi16m2 = (offset = 0) => (red, green, blue) => `\x1B[${38 + offset};2;${red};${green};${blue}m`;
+    styles2 = {
+      modifier: {
+        reset: [0, 0],
+        // 21 isn't widely supported and 22 does the same thing
+        bold: [1, 22],
+        dim: [2, 22],
+        italic: [3, 23],
+        underline: [4, 24],
+        overline: [53, 55],
+        inverse: [7, 27],
+        hidden: [8, 28],
+        strikethrough: [9, 29]
+      },
+      color: {
+        black: [30, 39],
+        red: [31, 39],
+        green: [32, 39],
+        yellow: [33, 39],
+        blue: [34, 39],
+        magenta: [35, 39],
+        cyan: [36, 39],
+        white: [37, 39],
+        // Bright color
+        blackBright: [90, 39],
+        gray: [90, 39],
+        // Alias of `blackBright`
+        grey: [90, 39],
+        // Alias of `blackBright`
+        redBright: [91, 39],
+        greenBright: [92, 39],
+        yellowBright: [93, 39],
+        blueBright: [94, 39],
+        magentaBright: [95, 39],
+        cyanBright: [96, 39],
+        whiteBright: [97, 39]
+      },
+      bgColor: {
+        bgBlack: [40, 49],
+        bgRed: [41, 49],
+        bgGreen: [42, 49],
+        bgYellow: [43, 49],
+        bgBlue: [44, 49],
+        bgMagenta: [45, 49],
+        bgCyan: [46, 49],
+        bgWhite: [47, 49],
+        // Bright color
+        bgBlackBright: [100, 49],
+        bgGray: [100, 49],
+        // Alias of `bgBlackBright`
+        bgGrey: [100, 49],
+        // Alias of `bgBlackBright`
+        bgRedBright: [101, 49],
+        bgGreenBright: [102, 49],
+        bgYellowBright: [103, 49],
+        bgBlueBright: [104, 49],
+        bgMagentaBright: [105, 49],
+        bgCyanBright: [106, 49],
+        bgWhiteBright: [107, 49]
+      }
+    };
+    modifierNames2 = Object.keys(styles2.modifier);
+    foregroundColorNames2 = Object.keys(styles2.color);
+    backgroundColorNames2 = Object.keys(styles2.bgColor);
+    colorNames2 = [...foregroundColorNames2, ...backgroundColorNames2];
+    ansiStyles2 = assembleStyles2();
+    ansi_styles_default2 = ansiStyles2;
+  }
+});
+
+// ../node_modules/chalk/source/vendor/supports-color/index.js
+import process2 from "node:process";
+import os from "node:os";
+import tty from "node:tty";
+function hasFlag(flag, argv = globalThis.Deno ? globalThis.Deno.args : process2.argv) {
+  const prefix = flag.startsWith("-") ? "" : flag.length === 1 ? "-" : "--";
+  const position = argv.indexOf(prefix + flag);
+  const terminatorPosition = argv.indexOf("--");
+  return position !== -1 && (terminatorPosition === -1 || position < terminatorPosition);
+}
+function envForceColor() {
+  if ("FORCE_COLOR" in env2) {
+    if (env2.FORCE_COLOR === "true") {
+      return 1;
+    }
+    if (env2.FORCE_COLOR === "false") {
+      return 0;
+    }
+    return env2.FORCE_COLOR.length === 0 ? 1 : Math.min(Number.parseInt(env2.FORCE_COLOR, 10), 3);
+  }
+}
+function translateLevel(level) {
+  if (level === 0) {
+    return false;
+  }
+  return {
+    level,
+    hasBasic: true,
+    has256: level >= 2,
+    has16m: level >= 3
+  };
+}
+function _supportsColor(haveStream, { streamIsTTY, sniffFlags = true } = {}) {
+  const noFlagForceColor = envForceColor();
+  if (noFlagForceColor !== void 0) {
+    flagForceColor = noFlagForceColor;
+  }
+  const forceColor = sniffFlags ? flagForceColor : noFlagForceColor;
+  if (forceColor === 0) {
+    return 0;
+  }
+  if (sniffFlags) {
+    if (hasFlag("color=16m") || hasFlag("color=full") || hasFlag("color=truecolor")) {
+      return 3;
+    }
+    if (hasFlag("color=256")) {
+      return 2;
+    }
+  }
+  if ("TF_BUILD" in env2 && "AGENT_NAME" in env2) {
+    return 1;
+  }
+  if (haveStream && !streamIsTTY && forceColor === void 0) {
+    return 0;
+  }
+  const min = forceColor || 0;
+  if (env2.TERM === "dumb") {
+    return min;
+  }
+  if (process2.platform === "win32") {
+    const osRelease = os.release().split(".");
+    if (Number(osRelease[0]) >= 10 && Number(osRelease[2]) >= 10586) {
+      return Number(osRelease[2]) >= 14931 ? 3 : 2;
+    }
+    return 1;
+  }
+  if ("CI" in env2) {
+    if (["GITHUB_ACTIONS", "GITEA_ACTIONS", "CIRCLECI"].some((key) => key in env2)) {
+      return 3;
+    }
+    if (["TRAVIS", "APPVEYOR", "GITLAB_CI", "BUILDKITE", "DRONE"].some((sign) => sign in env2) || env2.CI_NAME === "codeship") {
+      return 1;
+    }
+    return min;
+  }
+  if ("TEAMCITY_VERSION" in env2) {
+    return /^(9\.(0*[1-9]\d*)\.|\d{2,}\.)/.test(env2.TEAMCITY_VERSION) ? 1 : 0;
+  }
+  if (env2.COLORTERM === "truecolor") {
+    return 3;
+  }
+  if (env2.TERM === "xterm-kitty") {
+    return 3;
+  }
+  if (env2.TERM === "xterm-ghostty") {
+    return 3;
+  }
+  if (env2.TERM === "wezterm") {
+    return 3;
+  }
+  if ("TERM_PROGRAM" in env2) {
+    const version = Number.parseInt((env2.TERM_PROGRAM_VERSION || "").split(".")[0], 10);
+    switch (env2.TERM_PROGRAM) {
+      case "iTerm.app": {
+        return version >= 3 ? 3 : 2;
+      }
+      case "Apple_Terminal": {
+        return 2;
+      }
+    }
+  }
+  if (/-256(color)?$/i.test(env2.TERM)) {
+    return 2;
+  }
+  if (/^screen|^xterm|^vt100|^vt220|^rxvt|color|ansi|cygwin|linux/i.test(env2.TERM)) {
+    return 1;
+  }
+  if ("COLORTERM" in env2) {
+    return 1;
+  }
+  return min;
+}
+function createSupportsColor(stream, options = {}) {
+  const level = _supportsColor(stream, {
+    streamIsTTY: stream && stream.isTTY,
+    ...options
+  });
+  return translateLevel(level);
+}
+var env2, flagForceColor, supportsColor, supports_color_default;
+var init_supports_color = __esm({
+  "../node_modules/chalk/source/vendor/supports-color/index.js"() {
+    ({ env: env2 } = process2);
+    if (hasFlag("no-color") || hasFlag("no-colors") || hasFlag("color=false") || hasFlag("color=never")) {
+      flagForceColor = 0;
+    } else if (hasFlag("color") || hasFlag("colors") || hasFlag("color=true") || hasFlag("color=always")) {
+      flagForceColor = 1;
+    }
+    supportsColor = {
+      stdout: createSupportsColor({ isTTY: tty.isatty(1) }),
+      stderr: createSupportsColor({ isTTY: tty.isatty(2) })
+    };
+    supports_color_default = supportsColor;
+  }
+});
+
+// ../node_modules/chalk/source/utilities.js
+function stringReplaceAll(string, substring, replacer) {
+  let index = string.indexOf(substring);
+  if (index === -1) {
+    return string;
+  }
+  const substringLength = substring.length;
+  let endIndex = 0;
+  let returnValue = "";
+  do {
+    returnValue += string.slice(endIndex, index) + substring + replacer;
+    endIndex = index + substringLength;
+    index = string.indexOf(substring, endIndex);
+  } while (index !== -1);
+  returnValue += string.slice(endIndex);
+  return returnValue;
+}
+function stringEncaseCRLFWithFirstIndex(string, prefix, postfix, index) {
+  let endIndex = 0;
+  let returnValue = "";
+  do {
+    const gotCR = string[index - 1] === "\r";
+    returnValue += string.slice(endIndex, gotCR ? index - 1 : index) + prefix + (gotCR ? "\r\n" : "\n") + postfix;
+    endIndex = index + 1;
+    index = string.indexOf("\n", endIndex);
+  } while (index !== -1);
+  returnValue += string.slice(endIndex);
+  return returnValue;
+}
+var init_utilities2 = __esm({
+  "../node_modules/chalk/source/utilities.js"() {
+  }
+});
+
+// ../node_modules/chalk/source/index.js
+function createChalk(options) {
+  return chalkFactory(options);
+}
+var stdoutColor, stderrColor, GENERATOR, STYLER, IS_EMPTY, levelMapping, styles3, applyOptions, chalkFactory, getModelAnsi, usedModels, proto, createStyler, createBuilder, applyStyle, chalk, chalkStderr, source_default;
+var init_source = __esm({
+  "../node_modules/chalk/source/index.js"() {
+    init_ansi_styles2();
+    init_supports_color();
+    init_utilities2();
+    ({ stdout: stdoutColor, stderr: stderrColor } = supports_color_default);
+    GENERATOR = /* @__PURE__ */ Symbol("GENERATOR");
+    STYLER = /* @__PURE__ */ Symbol("STYLER");
+    IS_EMPTY = /* @__PURE__ */ Symbol("IS_EMPTY");
+    levelMapping = [
+      "ansi",
+      "ansi",
+      "ansi256",
+      "ansi16m"
+    ];
+    styles3 = /* @__PURE__ */ Object.create(null);
+    applyOptions = (object, options = {}) => {
+      if (options.level && !(Number.isInteger(options.level) && options.level >= 0 && options.level <= 3)) {
+        throw new Error("The `level` option should be an integer from 0 to 3");
+      }
+      const colorLevel = stdoutColor ? stdoutColor.level : 0;
+      object.level = options.level === void 0 ? colorLevel : options.level;
+    };
+    chalkFactory = (options) => {
+      const chalk2 = (...strings) => strings.join(" ");
+      applyOptions(chalk2, options);
+      Object.setPrototypeOf(chalk2, createChalk.prototype);
+      return chalk2;
+    };
+    Object.setPrototypeOf(createChalk.prototype, Function.prototype);
+    for (const [styleName, style] of Object.entries(ansi_styles_default2)) {
+      styles3[styleName] = {
+        get() {
+          const builder = createBuilder(this, createStyler(style.open, style.close, this[STYLER]), this[IS_EMPTY]);
+          Object.defineProperty(this, styleName, { value: builder });
+          return builder;
+        }
+      };
+    }
+    styles3.visible = {
+      get() {
+        const builder = createBuilder(this, this[STYLER], true);
+        Object.defineProperty(this, "visible", { value: builder });
+        return builder;
+      }
+    };
+    getModelAnsi = (model, level, type, ...arguments_) => {
+      if (model === "rgb") {
+        if (level === "ansi16m") {
+          return ansi_styles_default2[type].ansi16m(...arguments_);
+        }
+        if (level === "ansi256") {
+          return ansi_styles_default2[type].ansi256(ansi_styles_default2.rgbToAnsi256(...arguments_));
+        }
+        return ansi_styles_default2[type].ansi(ansi_styles_default2.rgbToAnsi(...arguments_));
+      }
+      if (model === "hex") {
+        return getModelAnsi("rgb", level, type, ...ansi_styles_default2.hexToRgb(...arguments_));
+      }
+      return ansi_styles_default2[type][model](...arguments_);
+    };
+    usedModels = ["rgb", "hex", "ansi256"];
+    for (const model of usedModels) {
+      styles3[model] = {
+        get() {
+          const { level } = this;
+          return function(...arguments_) {
+            const styler = createStyler(getModelAnsi(model, levelMapping[level], "color", ...arguments_), ansi_styles_default2.color.close, this[STYLER]);
+            return createBuilder(this, styler, this[IS_EMPTY]);
+          };
+        }
+      };
+      const bgModel = "bg" + model[0].toUpperCase() + model.slice(1);
+      styles3[bgModel] = {
+        get() {
+          const { level } = this;
+          return function(...arguments_) {
+            const styler = createStyler(getModelAnsi(model, levelMapping[level], "bgColor", ...arguments_), ansi_styles_default2.bgColor.close, this[STYLER]);
+            return createBuilder(this, styler, this[IS_EMPTY]);
+          };
+        }
+      };
+    }
+    proto = Object.defineProperties(() => {
+    }, {
+      ...styles3,
+      level: {
+        enumerable: true,
+        get() {
+          return this[GENERATOR].level;
+        },
+        set(level) {
+          this[GENERATOR].level = level;
+        }
+      }
+    });
+    createStyler = (open, close, parent) => {
+      let openAll;
+      let closeAll;
+      if (parent === void 0) {
+        openAll = open;
+        closeAll = close;
+      } else {
+        openAll = parent.openAll + open;
+        closeAll = close + parent.closeAll;
+      }
+      return {
+        open,
+        close,
+        openAll,
+        closeAll,
+        parent
+      };
+    };
+    createBuilder = (self2, _styler, _isEmpty) => {
+      const builder = (...arguments_) => applyStyle(builder, arguments_.length === 1 ? "" + arguments_[0] : arguments_.join(" "));
+      Object.setPrototypeOf(builder, proto);
+      builder[GENERATOR] = self2;
+      builder[STYLER] = _styler;
+      builder[IS_EMPTY] = _isEmpty;
+      return builder;
+    };
+    applyStyle = (self2, string) => {
+      if (self2.level <= 0 || !string) {
+        return self2[IS_EMPTY] ? "" : string;
+      }
+      let styler = self2[STYLER];
+      if (styler === void 0) {
+        return string;
+      }
+      const { openAll, closeAll } = styler;
+      if (string.includes("\x1B")) {
+        while (styler !== void 0) {
+          string = stringReplaceAll(string, styler.close, styler.open);
+          styler = styler.parent;
+        }
+      }
+      const lfIndex = string.indexOf("\n");
+      if (lfIndex !== -1) {
+        string = stringEncaseCRLFWithFirstIndex(string, closeAll, openAll, lfIndex);
+      }
+      return openAll + string + closeAll;
+    };
+    Object.defineProperties(createChalk.prototype, styles3);
+    chalk = createChalk();
+    chalkStderr = createChalk({ level: stderrColor ? stderrColor.level : 0 });
+    source_default = chalk;
+  }
+});
+
+// packages/hermes-ink/src/ink/colorize.ts
+function boostChalkLevelForXtermJs() {
+  if (process.env.TERM_PROGRAM === "vscode" && source_default.level === 2) {
+    source_default.level = 3;
+    return true;
+  }
+  return false;
+}
+function shouldUseRichEightBitDowngradeForLegacyAppleTerminal(env3 = process.env, level = source_default.level) {
+  const termProgram = (env3.TERM_PROGRAM ?? "").trim();
+  const truecolorOverride = /^(?:1|true|yes|on)$/i.test((env3.HERMES_TUI_TRUECOLOR ?? "").trim());
+  const advertisesTruecolor = /^(?:truecolor|24bit)$/i.test((env3.COLORTERM ?? "").trim());
+  return termProgram === "Apple_Terminal" && !truecolorOverride && !advertisesTruecolor && !("FORCE_COLOR" in env3) && level === 2;
+}
+function richEightBitColorNumber(red, green, blue) {
+  const rn = red / 255;
+  const gn = green / 255;
+  const bn = blue / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const lightness = (max + min) / 2;
+  const saturation = max === min ? 0 : lightness > 0.5 ? (max - min) / (2 - max - min) : (max - min) / (max + min);
+  if (saturation < 0.15) {
+    const gray = Math.round(lightness * 25);
+    return gray === 0 ? 16 : gray === 25 ? 231 : 231 + gray;
+  }
+  const sixRed = red < 95 ? red / 95 : 1 + (red - 95) / 40;
+  const sixGreen = green < 95 ? green / 95 : 1 + (green - 95) / 40;
+  const sixBlue = blue < 95 ? blue / 95 : 1 + (blue - 95) / 40;
+  return 16 + 36 * Math.round(sixRed) + 6 * Math.round(sixGreen) + Math.round(sixBlue);
+}
+function clampChalkLevelForTmux() {
+  if (process.env.TMUX && source_default.level > 2) {
+    source_default.level = 2;
+    return true;
+  }
+  return false;
+}
+function applyTextStyles(text, styles5) {
+  let result = text;
+  if (styles5.inverse) {
+    result = source_default.inverse(result);
+  }
+  if (styles5.strikethrough) {
+    result = source_default.strikethrough(result);
+  }
+  if (styles5.underline) {
+    result = source_default.underline(result);
+  }
+  if (styles5.italic) {
+    result = source_default.italic(result);
+  }
+  if (styles5.bold) {
+    result = source_default.bold(result);
+  }
+  if (styles5.dim) {
+    result = source_default.dim(result);
+  }
+  if (styles5.color) {
+    result = colorize(result, styles5.color, "foreground");
+  }
+  if (styles5.backgroundColor) {
+    result = colorize(result, styles5.backgroundColor, "background");
+  }
+  return result;
+}
+function applyColor(text, color) {
+  if (!color) {
+    return text;
+  }
+  return colorize(text, color, "foreground");
+}
+var CHALK_BOOSTED_FOR_XTERMJS, CHALK_CLAMPED_FOR_TMUX, CHALK_USES_RICH_EIGHT_BIT_DOWNGRADE, RGB_REGEX, ANSI_REGEX, HEX_REGEX, colorize;
+var init_colorize = __esm({
+  "packages/hermes-ink/src/ink/colorize.ts"() {
+    "use strict";
+    init_source();
+    CHALK_BOOSTED_FOR_XTERMJS = boostChalkLevelForXtermJs();
+    CHALK_CLAMPED_FOR_TMUX = clampChalkLevelForTmux();
+    CHALK_USES_RICH_EIGHT_BIT_DOWNGRADE = shouldUseRichEightBitDowngradeForLegacyAppleTerminal();
+    RGB_REGEX = /^rgb\(\s?(\d+),\s?(\d+),\s?(\d+)\s?\)$/;
+    ANSI_REGEX = /^ansi256\(\s?(\d+)\s?\)$/;
+    HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
+    colorize = (str, color, type) => {
+      if (!color) {
+        return str;
+      }
+      if (color.startsWith("ansi:")) {
+        const value = color.substring("ansi:".length);
+        switch (value) {
+          case "black":
+            return type === "foreground" ? source_default.black(str) : source_default.bgBlack(str);
+          case "red":
+            return type === "foreground" ? source_default.red(str) : source_default.bgRed(str);
+          case "green":
+            return type === "foreground" ? source_default.green(str) : source_default.bgGreen(str);
+          case "yellow":
+            return type === "foreground" ? source_default.yellow(str) : source_default.bgYellow(str);
+          case "blue":
+            return type === "foreground" ? source_default.blue(str) : source_default.bgBlue(str);
+          case "magenta":
+            return type === "foreground" ? source_default.magenta(str) : source_default.bgMagenta(str);
+          case "cyan":
+            return type === "foreground" ? source_default.cyan(str) : source_default.bgCyan(str);
+          case "white":
+            return type === "foreground" ? source_default.white(str) : source_default.bgWhite(str);
+          case "blackBright":
+            return type === "foreground" ? source_default.blackBright(str) : source_default.bgBlackBright(str);
+          case "redBright":
+            return type === "foreground" ? source_default.redBright(str) : source_default.bgRedBright(str);
+          case "greenBright":
+            return type === "foreground" ? source_default.greenBright(str) : source_default.bgGreenBright(str);
+          case "yellowBright":
+            return type === "foreground" ? source_default.yellowBright(str) : source_default.bgYellowBright(str);
+          case "blueBright":
+            return type === "foreground" ? source_default.blueBright(str) : source_default.bgBlueBright(str);
+          case "magentaBright":
+            return type === "foreground" ? source_default.magentaBright(str) : source_default.bgMagentaBright(str);
+          case "cyanBright":
+            return type === "foreground" ? source_default.cyanBright(str) : source_default.bgCyanBright(str);
+          case "whiteBright":
+            return type === "foreground" ? source_default.whiteBright(str) : source_default.bgWhiteBright(str);
+        }
+      }
+      if (color.startsWith("#")) {
+        if (HEX_REGEX.test(color) && CHALK_USES_RICH_EIGHT_BIT_DOWNGRADE) {
+          const value = Number.parseInt(color.slice(1), 16);
+          const red = value >> 16 & 255;
+          const green = value >> 8 & 255;
+          const blue = value & 255;
+          const ansi = richEightBitColorNumber(red, green, blue);
+          return type === "foreground" ? source_default.ansi256(ansi)(str) : source_default.bgAnsi256(ansi)(str);
+        }
+        return type === "foreground" ? source_default.hex(color)(str) : source_default.bgHex(color)(str);
+      }
+      if (color.startsWith("ansi256")) {
+        const matches = ANSI_REGEX.exec(color);
+        if (!matches) {
+          return str;
+        }
+        const value = Number(matches[1]);
+        return type === "foreground" ? source_default.ansi256(value)(str) : source_default.bgAnsi256(value)(str);
+      }
+      if (color.startsWith("rgb")) {
+        const matches = RGB_REGEX.exec(color);
+        if (!matches) {
+          return str;
+        }
+        const firstValue = Number(matches[1]);
+        const secondValue = Number(matches[2]);
+        const thirdValue = Number(matches[3]);
+        if (CHALK_USES_RICH_EIGHT_BIT_DOWNGRADE) {
+          const ansi = richEightBitColorNumber(firstValue, secondValue, thirdValue);
+          return type === "foreground" ? source_default.ansi256(ansi)(str) : source_default.bgAnsi256(ansi)(str);
+        }
+        return type === "foreground" ? source_default.rgb(firstValue, secondValue, thirdValue)(str) : source_default.bgRgb(firstValue, secondValue, thirdValue)(str);
+      }
+      return str;
+    };
   }
 });
 
@@ -26215,6 +26898,9 @@ function parseOscColor2(data) {
 }
 function supportsExtendedKeys() {
   return EXTENDED_KEYS_TERMINALS.includes(env.terminal ?? "");
+}
+function skipKittyKeyboardProtocol() {
+  return env.terminal === "ghostty";
 }
 function writeDiffToTerminal(terminal, diff2, skipSyncMarkers = false, onDrain) {
   if (diff2.length === 0) {
@@ -52330,7 +53016,7 @@ function applyPositionEdge(node, edge, v) {
     node.setPosition(edge, Number.NaN);
   }
 }
-var applyPositionStyles, applyOverflowStyles, applyMarginStyles, applyPaddingStyles, applyFlexStyles, applyDimensionStyles, applyDisplayStyles, applyBorderStyles, applyGapStyles, styles2, styles_default;
+var applyPositionStyles, applyOverflowStyles, applyMarginStyles, applyPaddingStyles, applyFlexStyles, applyDimensionStyles, applyDisplayStyles, applyBorderStyles, applyGapStyles, styles4, styles_default;
 var init_styles = __esm({
   "packages/hermes-ink/src/ink/styles.ts"() {
     "use strict";
@@ -52586,7 +53272,7 @@ var init_styles = __esm({
         node.setGap(LayoutGutter.Row, style.rowGap ?? 0);
       }
     };
-    styles2 = (node, style = {}, resolvedStyle) => {
+    styles4 = (node, style = {}, resolvedStyle) => {
       applyPositionStyles(node, style);
       applyOverflowStyles(node, style);
       applyMarginStyles(node, style);
@@ -52597,7 +53283,7 @@ var init_styles = __esm({
       applyBorderStyles(node, style, resolvedStyle);
       applyGapStyles(node, style);
     };
-    styles_default = styles2;
+    styles_default = styles4;
   }
 });
 
@@ -53541,6 +54227,64 @@ var init_geometry = __esm({
   }
 });
 
+// packages/hermes-ink/src/ink/ansi-transition.ts
+function weightAtoms(code) {
+  const match = SGR_PARAMS_RE.exec(code.code);
+  if (!match) {
+    return [];
+  }
+  const parts = (match[1] || "0").split(";");
+  const atoms = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i] || "0";
+    if ((p === "38" || p === "48") && i + 1 < parts.length) {
+      i += parts[i + 1] === "5" ? 2 : parts[i + 1] === "2" ? 4 : 0;
+      continue;
+    }
+    if (p === "1" || p === "2") {
+      atoms.push(p);
+    }
+  }
+  return atoms;
+}
+function transitionAnsiCodes(from, to) {
+  const fromAtoms = new Set(from.flatMap(weightAtoms));
+  if (fromAtoms.size === 0) {
+    return diffAnsiCodes(from, to);
+  }
+  const toAtoms = new Set(to.flatMap(weightAtoms));
+  let removesWeight = false;
+  for (const atom2 of fromAtoms) {
+    if (!toAtoms.has(atom2)) {
+      removesWeight = true;
+      break;
+    }
+  }
+  if (!removesWeight) {
+    return diffAnsiCodes(from, to);
+  }
+  const rest = diffAnsiCodes(
+    from.filter((code) => !carriesWeight(code)),
+    to.filter((code) => !carriesWeight(code))
+  );
+  return [WEIGHT_RESET, ...rest, ...to.filter(carriesWeight)];
+}
+var WEIGHT_END, WEIGHT_RESET, SGR_PARAMS_RE, carriesWeight;
+var init_ansi_transition = __esm({
+  "packages/hermes-ink/src/ink/ansi-transition.ts"() {
+    "use strict";
+    init_build();
+    WEIGHT_END = "\x1B[22m";
+    WEIGHT_RESET = {
+      type: "ansi",
+      code: WEIGHT_END,
+      endCode: WEIGHT_END
+    };
+    SGR_PARAMS_RE = /^\u001b\[([0-9;]*)m$/;
+    carriesWeight = (code) => weightAtoms(code).length > 0;
+  }
+});
+
 // packages/hermes-ink/src/ink/screen.ts
 function hasVisibleSpaceEffect(styles5) {
   for (const style of styles5) {
@@ -54160,6 +54904,7 @@ var init_screen = __esm({
   "packages/hermes-ink/src/ink/screen.ts"() {
     "use strict";
     init_build();
+    init_ansi_transition();
     init_geometry();
     init_ansi();
     init_warn();
@@ -54287,7 +55032,7 @@ var init_screen = __esm({
           if (this.transitionCache.size >= MAX_TRANSITION_CACHE) {
             this.transitionCache.clear();
           }
-          str = ansiCodesToString(diffAnsiCodes(this.get(fromId), this.get(toId)));
+          str = ansiCodesToString(transitionAnsiCodes(this.get(fromId), this.get(toId)));
           this.transitionCache.set(key, str);
         }
         return str;
@@ -55339,684 +56084,6 @@ function indentString(string, count = 1, options = {}) {
 }
 var init_indent_string = __esm({
   "../node_modules/indent-string/index.js"() {
-  }
-});
-
-// ../node_modules/chalk/source/vendor/ansi-styles/index.js
-function assembleStyles2() {
-  const codes = /* @__PURE__ */ new Map();
-  for (const [groupName, group] of Object.entries(styles3)) {
-    for (const [styleName, style] of Object.entries(group)) {
-      styles3[styleName] = {
-        open: `\x1B[${style[0]}m`,
-        close: `\x1B[${style[1]}m`
-      };
-      group[styleName] = styles3[styleName];
-      codes.set(style[0], style[1]);
-    }
-    Object.defineProperty(styles3, groupName, {
-      value: group,
-      enumerable: false
-    });
-  }
-  Object.defineProperty(styles3, "codes", {
-    value: codes,
-    enumerable: false
-  });
-  styles3.color.close = "\x1B[39m";
-  styles3.bgColor.close = "\x1B[49m";
-  styles3.color.ansi = wrapAnsi162();
-  styles3.color.ansi256 = wrapAnsi2562();
-  styles3.color.ansi16m = wrapAnsi16m2();
-  styles3.bgColor.ansi = wrapAnsi162(ANSI_BACKGROUND_OFFSET2);
-  styles3.bgColor.ansi256 = wrapAnsi2562(ANSI_BACKGROUND_OFFSET2);
-  styles3.bgColor.ansi16m = wrapAnsi16m2(ANSI_BACKGROUND_OFFSET2);
-  Object.defineProperties(styles3, {
-    rgbToAnsi256: {
-      value(red, green, blue) {
-        if (red === green && green === blue) {
-          if (red < 8) {
-            return 16;
-          }
-          if (red > 248) {
-            return 231;
-          }
-          return Math.round((red - 8) / 247 * 24) + 232;
-        }
-        return 16 + 36 * Math.round(red / 255 * 5) + 6 * Math.round(green / 255 * 5) + Math.round(blue / 255 * 5);
-      },
-      enumerable: false
-    },
-    hexToRgb: {
-      value(hex2) {
-        const matches = /[a-f\d]{6}|[a-f\d]{3}/i.exec(hex2.toString(16));
-        if (!matches) {
-          return [0, 0, 0];
-        }
-        let [colorString] = matches;
-        if (colorString.length === 3) {
-          colorString = [...colorString].map((character) => character + character).join("");
-        }
-        const integer = Number.parseInt(colorString, 16);
-        return [
-          /* eslint-disable no-bitwise */
-          integer >> 16 & 255,
-          integer >> 8 & 255,
-          integer & 255
-          /* eslint-enable no-bitwise */
-        ];
-      },
-      enumerable: false
-    },
-    hexToAnsi256: {
-      value: (hex2) => styles3.rgbToAnsi256(...styles3.hexToRgb(hex2)),
-      enumerable: false
-    },
-    ansi256ToAnsi: {
-      value(code) {
-        if (code < 8) {
-          return 30 + code;
-        }
-        if (code < 16) {
-          return 90 + (code - 8);
-        }
-        let red;
-        let green;
-        let blue;
-        if (code >= 232) {
-          red = ((code - 232) * 10 + 8) / 255;
-          green = red;
-          blue = red;
-        } else {
-          code -= 16;
-          const remainder = code % 36;
-          red = Math.floor(code / 36) / 5;
-          green = Math.floor(remainder / 6) / 5;
-          blue = remainder % 6 / 5;
-        }
-        const value = Math.max(red, green, blue) * 2;
-        if (value === 0) {
-          return 30;
-        }
-        let result = 30 + (Math.round(blue) << 2 | Math.round(green) << 1 | Math.round(red));
-        if (value === 2) {
-          result += 60;
-        }
-        return result;
-      },
-      enumerable: false
-    },
-    rgbToAnsi: {
-      value: (red, green, blue) => styles3.ansi256ToAnsi(styles3.rgbToAnsi256(red, green, blue)),
-      enumerable: false
-    },
-    hexToAnsi: {
-      value: (hex2) => styles3.ansi256ToAnsi(styles3.hexToAnsi256(hex2)),
-      enumerable: false
-    }
-  });
-  return styles3;
-}
-var ANSI_BACKGROUND_OFFSET2, wrapAnsi162, wrapAnsi2562, wrapAnsi16m2, styles3, modifierNames2, foregroundColorNames2, backgroundColorNames2, colorNames2, ansiStyles2, ansi_styles_default2;
-var init_ansi_styles2 = __esm({
-  "../node_modules/chalk/source/vendor/ansi-styles/index.js"() {
-    ANSI_BACKGROUND_OFFSET2 = 10;
-    wrapAnsi162 = (offset = 0) => (code) => `\x1B[${code + offset}m`;
-    wrapAnsi2562 = (offset = 0) => (code) => `\x1B[${38 + offset};5;${code}m`;
-    wrapAnsi16m2 = (offset = 0) => (red, green, blue) => `\x1B[${38 + offset};2;${red};${green};${blue}m`;
-    styles3 = {
-      modifier: {
-        reset: [0, 0],
-        // 21 isn't widely supported and 22 does the same thing
-        bold: [1, 22],
-        dim: [2, 22],
-        italic: [3, 23],
-        underline: [4, 24],
-        overline: [53, 55],
-        inverse: [7, 27],
-        hidden: [8, 28],
-        strikethrough: [9, 29]
-      },
-      color: {
-        black: [30, 39],
-        red: [31, 39],
-        green: [32, 39],
-        yellow: [33, 39],
-        blue: [34, 39],
-        magenta: [35, 39],
-        cyan: [36, 39],
-        white: [37, 39],
-        // Bright color
-        blackBright: [90, 39],
-        gray: [90, 39],
-        // Alias of `blackBright`
-        grey: [90, 39],
-        // Alias of `blackBright`
-        redBright: [91, 39],
-        greenBright: [92, 39],
-        yellowBright: [93, 39],
-        blueBright: [94, 39],
-        magentaBright: [95, 39],
-        cyanBright: [96, 39],
-        whiteBright: [97, 39]
-      },
-      bgColor: {
-        bgBlack: [40, 49],
-        bgRed: [41, 49],
-        bgGreen: [42, 49],
-        bgYellow: [43, 49],
-        bgBlue: [44, 49],
-        bgMagenta: [45, 49],
-        bgCyan: [46, 49],
-        bgWhite: [47, 49],
-        // Bright color
-        bgBlackBright: [100, 49],
-        bgGray: [100, 49],
-        // Alias of `bgBlackBright`
-        bgGrey: [100, 49],
-        // Alias of `bgBlackBright`
-        bgRedBright: [101, 49],
-        bgGreenBright: [102, 49],
-        bgYellowBright: [103, 49],
-        bgBlueBright: [104, 49],
-        bgMagentaBright: [105, 49],
-        bgCyanBright: [106, 49],
-        bgWhiteBright: [107, 49]
-      }
-    };
-    modifierNames2 = Object.keys(styles3.modifier);
-    foregroundColorNames2 = Object.keys(styles3.color);
-    backgroundColorNames2 = Object.keys(styles3.bgColor);
-    colorNames2 = [...foregroundColorNames2, ...backgroundColorNames2];
-    ansiStyles2 = assembleStyles2();
-    ansi_styles_default2 = ansiStyles2;
-  }
-});
-
-// ../node_modules/chalk/source/vendor/supports-color/index.js
-import process2 from "node:process";
-import os from "node:os";
-import tty from "node:tty";
-function hasFlag(flag, argv = globalThis.Deno ? globalThis.Deno.args : process2.argv) {
-  const prefix = flag.startsWith("-") ? "" : flag.length === 1 ? "-" : "--";
-  const position = argv.indexOf(prefix + flag);
-  const terminatorPosition = argv.indexOf("--");
-  return position !== -1 && (terminatorPosition === -1 || position < terminatorPosition);
-}
-function envForceColor() {
-  if ("FORCE_COLOR" in env2) {
-    if (env2.FORCE_COLOR === "true") {
-      return 1;
-    }
-    if (env2.FORCE_COLOR === "false") {
-      return 0;
-    }
-    return env2.FORCE_COLOR.length === 0 ? 1 : Math.min(Number.parseInt(env2.FORCE_COLOR, 10), 3);
-  }
-}
-function translateLevel(level) {
-  if (level === 0) {
-    return false;
-  }
-  return {
-    level,
-    hasBasic: true,
-    has256: level >= 2,
-    has16m: level >= 3
-  };
-}
-function _supportsColor(haveStream, { streamIsTTY, sniffFlags = true } = {}) {
-  const noFlagForceColor = envForceColor();
-  if (noFlagForceColor !== void 0) {
-    flagForceColor = noFlagForceColor;
-  }
-  const forceColor = sniffFlags ? flagForceColor : noFlagForceColor;
-  if (forceColor === 0) {
-    return 0;
-  }
-  if (sniffFlags) {
-    if (hasFlag("color=16m") || hasFlag("color=full") || hasFlag("color=truecolor")) {
-      return 3;
-    }
-    if (hasFlag("color=256")) {
-      return 2;
-    }
-  }
-  if ("TF_BUILD" in env2 && "AGENT_NAME" in env2) {
-    return 1;
-  }
-  if (haveStream && !streamIsTTY && forceColor === void 0) {
-    return 0;
-  }
-  const min = forceColor || 0;
-  if (env2.TERM === "dumb") {
-    return min;
-  }
-  if (process2.platform === "win32") {
-    const osRelease = os.release().split(".");
-    if (Number(osRelease[0]) >= 10 && Number(osRelease[2]) >= 10586) {
-      return Number(osRelease[2]) >= 14931 ? 3 : 2;
-    }
-    return 1;
-  }
-  if ("CI" in env2) {
-    if (["GITHUB_ACTIONS", "GITEA_ACTIONS", "CIRCLECI"].some((key) => key in env2)) {
-      return 3;
-    }
-    if (["TRAVIS", "APPVEYOR", "GITLAB_CI", "BUILDKITE", "DRONE"].some((sign) => sign in env2) || env2.CI_NAME === "codeship") {
-      return 1;
-    }
-    return min;
-  }
-  if ("TEAMCITY_VERSION" in env2) {
-    return /^(9\.(0*[1-9]\d*)\.|\d{2,}\.)/.test(env2.TEAMCITY_VERSION) ? 1 : 0;
-  }
-  if (env2.COLORTERM === "truecolor") {
-    return 3;
-  }
-  if (env2.TERM === "xterm-kitty") {
-    return 3;
-  }
-  if (env2.TERM === "xterm-ghostty") {
-    return 3;
-  }
-  if (env2.TERM === "wezterm") {
-    return 3;
-  }
-  if ("TERM_PROGRAM" in env2) {
-    const version = Number.parseInt((env2.TERM_PROGRAM_VERSION || "").split(".")[0], 10);
-    switch (env2.TERM_PROGRAM) {
-      case "iTerm.app": {
-        return version >= 3 ? 3 : 2;
-      }
-      case "Apple_Terminal": {
-        return 2;
-      }
-    }
-  }
-  if (/-256(color)?$/i.test(env2.TERM)) {
-    return 2;
-  }
-  if (/^screen|^xterm|^vt100|^vt220|^rxvt|color|ansi|cygwin|linux/i.test(env2.TERM)) {
-    return 1;
-  }
-  if ("COLORTERM" in env2) {
-    return 1;
-  }
-  return min;
-}
-function createSupportsColor(stream, options = {}) {
-  const level = _supportsColor(stream, {
-    streamIsTTY: stream && stream.isTTY,
-    ...options
-  });
-  return translateLevel(level);
-}
-var env2, flagForceColor, supportsColor, supports_color_default;
-var init_supports_color = __esm({
-  "../node_modules/chalk/source/vendor/supports-color/index.js"() {
-    ({ env: env2 } = process2);
-    if (hasFlag("no-color") || hasFlag("no-colors") || hasFlag("color=false") || hasFlag("color=never")) {
-      flagForceColor = 0;
-    } else if (hasFlag("color") || hasFlag("colors") || hasFlag("color=true") || hasFlag("color=always")) {
-      flagForceColor = 1;
-    }
-    supportsColor = {
-      stdout: createSupportsColor({ isTTY: tty.isatty(1) }),
-      stderr: createSupportsColor({ isTTY: tty.isatty(2) })
-    };
-    supports_color_default = supportsColor;
-  }
-});
-
-// ../node_modules/chalk/source/utilities.js
-function stringReplaceAll(string, substring, replacer) {
-  let index = string.indexOf(substring);
-  if (index === -1) {
-    return string;
-  }
-  const substringLength = substring.length;
-  let endIndex = 0;
-  let returnValue = "";
-  do {
-    returnValue += string.slice(endIndex, index) + substring + replacer;
-    endIndex = index + substringLength;
-    index = string.indexOf(substring, endIndex);
-  } while (index !== -1);
-  returnValue += string.slice(endIndex);
-  return returnValue;
-}
-function stringEncaseCRLFWithFirstIndex(string, prefix, postfix, index) {
-  let endIndex = 0;
-  let returnValue = "";
-  do {
-    const gotCR = string[index - 1] === "\r";
-    returnValue += string.slice(endIndex, gotCR ? index - 1 : index) + prefix + (gotCR ? "\r\n" : "\n") + postfix;
-    endIndex = index + 1;
-    index = string.indexOf("\n", endIndex);
-  } while (index !== -1);
-  returnValue += string.slice(endIndex);
-  return returnValue;
-}
-var init_utilities2 = __esm({
-  "../node_modules/chalk/source/utilities.js"() {
-  }
-});
-
-// ../node_modules/chalk/source/index.js
-function createChalk(options) {
-  return chalkFactory(options);
-}
-var stdoutColor, stderrColor, GENERATOR, STYLER, IS_EMPTY, levelMapping, styles4, applyOptions, chalkFactory, getModelAnsi, usedModels, proto, createStyler, createBuilder, applyStyle, chalk, chalkStderr, source_default;
-var init_source = __esm({
-  "../node_modules/chalk/source/index.js"() {
-    init_ansi_styles2();
-    init_supports_color();
-    init_utilities2();
-    ({ stdout: stdoutColor, stderr: stderrColor } = supports_color_default);
-    GENERATOR = /* @__PURE__ */ Symbol("GENERATOR");
-    STYLER = /* @__PURE__ */ Symbol("STYLER");
-    IS_EMPTY = /* @__PURE__ */ Symbol("IS_EMPTY");
-    levelMapping = [
-      "ansi",
-      "ansi",
-      "ansi256",
-      "ansi16m"
-    ];
-    styles4 = /* @__PURE__ */ Object.create(null);
-    applyOptions = (object, options = {}) => {
-      if (options.level && !(Number.isInteger(options.level) && options.level >= 0 && options.level <= 3)) {
-        throw new Error("The `level` option should be an integer from 0 to 3");
-      }
-      const colorLevel = stdoutColor ? stdoutColor.level : 0;
-      object.level = options.level === void 0 ? colorLevel : options.level;
-    };
-    chalkFactory = (options) => {
-      const chalk2 = (...strings) => strings.join(" ");
-      applyOptions(chalk2, options);
-      Object.setPrototypeOf(chalk2, createChalk.prototype);
-      return chalk2;
-    };
-    Object.setPrototypeOf(createChalk.prototype, Function.prototype);
-    for (const [styleName, style] of Object.entries(ansi_styles_default2)) {
-      styles4[styleName] = {
-        get() {
-          const builder = createBuilder(this, createStyler(style.open, style.close, this[STYLER]), this[IS_EMPTY]);
-          Object.defineProperty(this, styleName, { value: builder });
-          return builder;
-        }
-      };
-    }
-    styles4.visible = {
-      get() {
-        const builder = createBuilder(this, this[STYLER], true);
-        Object.defineProperty(this, "visible", { value: builder });
-        return builder;
-      }
-    };
-    getModelAnsi = (model, level, type, ...arguments_) => {
-      if (model === "rgb") {
-        if (level === "ansi16m") {
-          return ansi_styles_default2[type].ansi16m(...arguments_);
-        }
-        if (level === "ansi256") {
-          return ansi_styles_default2[type].ansi256(ansi_styles_default2.rgbToAnsi256(...arguments_));
-        }
-        return ansi_styles_default2[type].ansi(ansi_styles_default2.rgbToAnsi(...arguments_));
-      }
-      if (model === "hex") {
-        return getModelAnsi("rgb", level, type, ...ansi_styles_default2.hexToRgb(...arguments_));
-      }
-      return ansi_styles_default2[type][model](...arguments_);
-    };
-    usedModels = ["rgb", "hex", "ansi256"];
-    for (const model of usedModels) {
-      styles4[model] = {
-        get() {
-          const { level } = this;
-          return function(...arguments_) {
-            const styler = createStyler(getModelAnsi(model, levelMapping[level], "color", ...arguments_), ansi_styles_default2.color.close, this[STYLER]);
-            return createBuilder(this, styler, this[IS_EMPTY]);
-          };
-        }
-      };
-      const bgModel = "bg" + model[0].toUpperCase() + model.slice(1);
-      styles4[bgModel] = {
-        get() {
-          const { level } = this;
-          return function(...arguments_) {
-            const styler = createStyler(getModelAnsi(model, levelMapping[level], "bgColor", ...arguments_), ansi_styles_default2.bgColor.close, this[STYLER]);
-            return createBuilder(this, styler, this[IS_EMPTY]);
-          };
-        }
-      };
-    }
-    proto = Object.defineProperties(() => {
-    }, {
-      ...styles4,
-      level: {
-        enumerable: true,
-        get() {
-          return this[GENERATOR].level;
-        },
-        set(level) {
-          this[GENERATOR].level = level;
-        }
-      }
-    });
-    createStyler = (open, close, parent) => {
-      let openAll;
-      let closeAll;
-      if (parent === void 0) {
-        openAll = open;
-        closeAll = close;
-      } else {
-        openAll = parent.openAll + open;
-        closeAll = close + parent.closeAll;
-      }
-      return {
-        open,
-        close,
-        openAll,
-        closeAll,
-        parent
-      };
-    };
-    createBuilder = (self2, _styler, _isEmpty) => {
-      const builder = (...arguments_) => applyStyle(builder, arguments_.length === 1 ? "" + arguments_[0] : arguments_.join(" "));
-      Object.setPrototypeOf(builder, proto);
-      builder[GENERATOR] = self2;
-      builder[STYLER] = _styler;
-      builder[IS_EMPTY] = _isEmpty;
-      return builder;
-    };
-    applyStyle = (self2, string) => {
-      if (self2.level <= 0 || !string) {
-        return self2[IS_EMPTY] ? "" : string;
-      }
-      let styler = self2[STYLER];
-      if (styler === void 0) {
-        return string;
-      }
-      const { openAll, closeAll } = styler;
-      if (string.includes("\x1B")) {
-        while (styler !== void 0) {
-          string = stringReplaceAll(string, styler.close, styler.open);
-          styler = styler.parent;
-        }
-      }
-      const lfIndex = string.indexOf("\n");
-      if (lfIndex !== -1) {
-        string = stringEncaseCRLFWithFirstIndex(string, closeAll, openAll, lfIndex);
-      }
-      return openAll + string + closeAll;
-    };
-    Object.defineProperties(createChalk.prototype, styles4);
-    chalk = createChalk();
-    chalkStderr = createChalk({ level: stderrColor ? stderrColor.level : 0 });
-    source_default = chalk;
-  }
-});
-
-// packages/hermes-ink/src/ink/colorize.ts
-function boostChalkLevelForXtermJs() {
-  if (process.env.TERM_PROGRAM === "vscode" && source_default.level === 2) {
-    source_default.level = 3;
-    return true;
-  }
-  return false;
-}
-function shouldUseRichEightBitDowngradeForLegacyAppleTerminal(env3 = process.env, level = source_default.level) {
-  const termProgram = (env3.TERM_PROGRAM ?? "").trim();
-  const truecolorOverride = /^(?:1|true|yes|on)$/i.test((env3.HERMES_TUI_TRUECOLOR ?? "").trim());
-  const advertisesTruecolor = /^(?:truecolor|24bit)$/i.test((env3.COLORTERM ?? "").trim());
-  return termProgram === "Apple_Terminal" && !truecolorOverride && !advertisesTruecolor && !("FORCE_COLOR" in env3) && level === 2;
-}
-function richEightBitColorNumber(red, green, blue) {
-  const rn = red / 255;
-  const gn = green / 255;
-  const bn = blue / 255;
-  const max = Math.max(rn, gn, bn);
-  const min = Math.min(rn, gn, bn);
-  const lightness = (max + min) / 2;
-  const saturation = max === min ? 0 : lightness > 0.5 ? (max - min) / (2 - max - min) : (max - min) / (max + min);
-  if (saturation < 0.15) {
-    const gray = Math.round(lightness * 25);
-    return gray === 0 ? 16 : gray === 25 ? 231 : 231 + gray;
-  }
-  const sixRed = red < 95 ? red / 95 : 1 + (red - 95) / 40;
-  const sixGreen = green < 95 ? green / 95 : 1 + (green - 95) / 40;
-  const sixBlue = blue < 95 ? blue / 95 : 1 + (blue - 95) / 40;
-  return 16 + 36 * Math.round(sixRed) + 6 * Math.round(sixGreen) + Math.round(sixBlue);
-}
-function clampChalkLevelForTmux() {
-  if (process.env.TMUX && source_default.level > 2) {
-    source_default.level = 2;
-    return true;
-  }
-  return false;
-}
-function applyTextStyles(text, styles5) {
-  let result = text;
-  if (styles5.inverse) {
-    result = source_default.inverse(result);
-  }
-  if (styles5.strikethrough) {
-    result = source_default.strikethrough(result);
-  }
-  if (styles5.underline) {
-    result = source_default.underline(result);
-  }
-  if (styles5.italic) {
-    result = source_default.italic(result);
-  }
-  if (styles5.bold) {
-    result = source_default.bold(result);
-  }
-  if (styles5.dim) {
-    result = source_default.dim(result);
-  }
-  if (styles5.color) {
-    result = colorize(result, styles5.color, "foreground");
-  }
-  if (styles5.backgroundColor) {
-    result = colorize(result, styles5.backgroundColor, "background");
-  }
-  return result;
-}
-function applyColor(text, color) {
-  if (!color) {
-    return text;
-  }
-  return colorize(text, color, "foreground");
-}
-var CHALK_BOOSTED_FOR_XTERMJS, CHALK_CLAMPED_FOR_TMUX, CHALK_USES_RICH_EIGHT_BIT_DOWNGRADE, RGB_REGEX, ANSI_REGEX, HEX_REGEX, colorize;
-var init_colorize = __esm({
-  "packages/hermes-ink/src/ink/colorize.ts"() {
-    "use strict";
-    init_source();
-    CHALK_BOOSTED_FOR_XTERMJS = boostChalkLevelForXtermJs();
-    CHALK_CLAMPED_FOR_TMUX = clampChalkLevelForTmux();
-    CHALK_USES_RICH_EIGHT_BIT_DOWNGRADE = shouldUseRichEightBitDowngradeForLegacyAppleTerminal();
-    RGB_REGEX = /^rgb\(\s?(\d+),\s?(\d+),\s?(\d+)\s?\)$/;
-    ANSI_REGEX = /^ansi256\(\s?(\d+)\s?\)$/;
-    HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
-    colorize = (str, color, type) => {
-      if (!color) {
-        return str;
-      }
-      if (color.startsWith("ansi:")) {
-        const value = color.substring("ansi:".length);
-        switch (value) {
-          case "black":
-            return type === "foreground" ? source_default.black(str) : source_default.bgBlack(str);
-          case "red":
-            return type === "foreground" ? source_default.red(str) : source_default.bgRed(str);
-          case "green":
-            return type === "foreground" ? source_default.green(str) : source_default.bgGreen(str);
-          case "yellow":
-            return type === "foreground" ? source_default.yellow(str) : source_default.bgYellow(str);
-          case "blue":
-            return type === "foreground" ? source_default.blue(str) : source_default.bgBlue(str);
-          case "magenta":
-            return type === "foreground" ? source_default.magenta(str) : source_default.bgMagenta(str);
-          case "cyan":
-            return type === "foreground" ? source_default.cyan(str) : source_default.bgCyan(str);
-          case "white":
-            return type === "foreground" ? source_default.white(str) : source_default.bgWhite(str);
-          case "blackBright":
-            return type === "foreground" ? source_default.blackBright(str) : source_default.bgBlackBright(str);
-          case "redBright":
-            return type === "foreground" ? source_default.redBright(str) : source_default.bgRedBright(str);
-          case "greenBright":
-            return type === "foreground" ? source_default.greenBright(str) : source_default.bgGreenBright(str);
-          case "yellowBright":
-            return type === "foreground" ? source_default.yellowBright(str) : source_default.bgYellowBright(str);
-          case "blueBright":
-            return type === "foreground" ? source_default.blueBright(str) : source_default.bgBlueBright(str);
-          case "magentaBright":
-            return type === "foreground" ? source_default.magentaBright(str) : source_default.bgMagentaBright(str);
-          case "cyanBright":
-            return type === "foreground" ? source_default.cyanBright(str) : source_default.bgCyanBright(str);
-          case "whiteBright":
-            return type === "foreground" ? source_default.whiteBright(str) : source_default.bgWhiteBright(str);
-        }
-      }
-      if (color.startsWith("#")) {
-        if (HEX_REGEX.test(color) && CHALK_USES_RICH_EIGHT_BIT_DOWNGRADE) {
-          const value = Number.parseInt(color.slice(1), 16);
-          const red = value >> 16 & 255;
-          const green = value >> 8 & 255;
-          const blue = value & 255;
-          const ansi = richEightBitColorNumber(red, green, blue);
-          return type === "foreground" ? source_default.ansi256(ansi)(str) : source_default.bgAnsi256(ansi)(str);
-        }
-        return type === "foreground" ? source_default.hex(color)(str) : source_default.bgHex(color)(str);
-      }
-      if (color.startsWith("ansi256")) {
-        const matches = ANSI_REGEX.exec(color);
-        if (!matches) {
-          return str;
-        }
-        const value = Number(matches[1]);
-        return type === "foreground" ? source_default.ansi256(value)(str) : source_default.bgAnsi256(value)(str);
-      }
-      if (color.startsWith("rgb")) {
-        const matches = RGB_REGEX.exec(color);
-        if (!matches) {
-          return str;
-        }
-        const firstValue = Number(matches[1]);
-        const secondValue = Number(matches[2]);
-        const thirdValue = Number(matches[3]);
-        if (CHALK_USES_RICH_EIGHT_BIT_DOWNGRADE) {
-          const ansi = richEightBitColorNumber(firstValue, secondValue, thirdValue);
-          return type === "foreground" ? source_default.ansi256(ansi)(str) : source_default.bgAnsi256(ansi)(str);
-        }
-        return type === "foreground" ? source_default.rgb(firstValue, secondValue, thirdValue)(str) : source_default.bgRgb(firstValue, secondValue, thirdValue)(str);
-      }
-      return str;
-    };
   }
 });
 
@@ -58088,7 +58155,7 @@ function inputToString(input) {
 function parseMultipleKeypresses(prevState, input = "") {
   const isFlush = input === null;
   const inputString = isFlush ? "" : inputToString(input);
-  const tokenizer = prevState._tokenizer ?? createTokenizer({ x10Mouse: true });
+  const tokenizer = prevState._tokenizer ?? createTokenizer({ x10Mouse: true, legacyAltEnter: true });
   const tokens = isFlush ? tokenizer.flush() : tokenizer.feed(inputString);
   const keys = [];
   let inPaste = prevState.mode === "IN_PASTE";
@@ -58297,9 +58364,10 @@ function parseKeypress(s = "") {
     }
     return createNavKey(s, "mouse", false);
   }
-  if (s === "\r" || s === "\n") {
+  if (s === "\r" || s === "\n" || s === "\x1B\r" || s === "\x1B\n") {
     key.raw = void 0;
     key.name = "return";
+    key.meta = s.startsWith("\x1B");
   } else if (s === "	") {
     key.name = "tab";
   } else if (s === "\b" || s === "\x1B\b") {
@@ -59665,7 +59733,9 @@ var init_App = __esm({
             this.props.stdout.write(EBP);
             this.props.stdout.write(EFE);
             if (supportsExtendedKeys()) {
-              this.props.stdout.write(ENABLE_KITTY_KEYBOARD);
+              if (!skipKittyKeyboardProtocol()) {
+                this.props.stdout.write(ENABLE_KITTY_KEYBOARD);
+              }
               this.props.stdout.write(ENABLE_MODIFY_OTHER_KEYS);
             }
             setImmediate(() => {
@@ -60286,6 +60356,7 @@ var init_log_update = __esm({
     "use strict";
     init_build();
     init_debug();
+    init_ansi_transition();
     init_screen();
     init_csi();
     init_osc();
@@ -60330,7 +60401,7 @@ var init_log_update = __esm({
                 currentHyperlink = cell.hyperlink;
               }
               const cellStyles = this.options.stylePool.get(cell.styleId);
-              const styleDiff = diffAnsiCodes(currentStyles, cellStyles);
+              const styleDiff = transitionAnsiCodes(currentStyles, cellStyles);
               if (styleDiff.length > 0) {
                 line += ansiCodesToString(styleDiff);
                 currentStyles = cellStyles;
@@ -60342,7 +60413,7 @@ var init_log_update = __esm({
             line += LINK_END;
             currentHyperlink = void 0;
           }
-          const resetCodes = diffAnsiCodes(currentStyles, []);
+          const resetCodes = transitionAnsiCodes(currentStyles, []);
           if (resetCodes.length > 0) {
             line += ansiCodesToString(resetCodes);
             currentStyles = [];
@@ -62465,6 +62536,12 @@ var init_ink = __esm({
       // render() takes; deferring into the atomic block means old content stays
       // visible until the new frame is fully ready.
       needsEraseBeforePaint = false;
+      // Scopes the scrollback-deep erase (CSI 3J) to resize healing only. Apple
+      // Terminal preserves alt-screen reflow artifacts in scrollback across a
+      // resize, which is the one case worth clearing history for. Other erase
+      // requesters (focus regain) must stay 2J-only — wiping the user's
+      // scrollback on an ordinary tab switch is data loss, not recovery.
+      needsDeepEraseBeforePaint = false;
       // Native cursor positioning: a component (via useDeclaredCursor) declares
       // where the terminal cursor should be parked after each frame. Terminal
       // emulators render IME preedit text at the physical cursor position, and
@@ -62564,6 +62641,7 @@ var init_ink = __esm({
         this.options.stdout.write(DISABLE_MOUSE_TRACKING + enableMouseTrackingFor(this.altScreenMouseTracking));
         this.resetFramesForAltScreen();
         this.needsEraseBeforePaint = true;
+        this.needsDeepEraseBeforePaint = true;
         this.resizeSettleTimer = setTimeout(() => {
           this.resizeSettleTimer = null;
           if (!this.canAltScreenRepaint()) {
@@ -62571,6 +62649,7 @@ var init_ink = __esm({
           }
           this.resetFramesForAltScreen();
           this.needsEraseBeforePaint = true;
+          this.needsDeepEraseBeforePaint = true;
           this.render(this.currentNode);
         }, 160);
       }
@@ -62583,7 +62662,14 @@ var init_ink = __esm({
             return;
           }
           this.reassertTerminalModes(false);
-          this.forceRedraw();
+          if (this.altScreenActive) {
+            this.resetFramesForAltScreen();
+          } else {
+            this.repaint();
+            this.invalidatePrevFrame();
+          }
+          this.needsEraseBeforePaint = true;
+          this.onRender();
         });
       }
       resolveExitPromise = () => {
@@ -62642,7 +62728,7 @@ var init_ink = __esm({
         }
         this.resume();
         this.options.stdout.write(
-          "\x1B[?1004h" + (supportsExtendedKeys() ? DISABLE_KITTY_KEYBOARD + ENABLE_KITTY_KEYBOARD + ENABLE_MODIFY_OTHER_KEYS : "")
+          "\x1B[?1004h" + (supportsExtendedKeys() ? DISABLE_KITTY_KEYBOARD + (skipKittyKeyboardProtocol() ? "" : ENABLE_KITTY_KEYBOARD) + ENABLE_MODIFY_OTHER_KEYS : "")
         );
       }
       onRender() {
@@ -62796,11 +62882,18 @@ var init_ink = __esm({
         if (this.altScreenActive && (hasDiff || needsAltScreenErase)) {
           if (needsAltScreenErase) {
             this.needsEraseBeforePaint = false;
-            optimized.unshift(needsAltScreenResizeScrollbackClear() ? DEEP_ERASE_THEN_HOME_PATCH : ERASE_THEN_HOME_PATCH);
+            const deep = this.needsDeepEraseBeforePaint && needsAltScreenResizeScrollbackClear();
+            this.needsDeepEraseBeforePaint = false;
+            optimized.unshift(deep ? DEEP_ERASE_THEN_HOME_PATCH : ERASE_THEN_HOME_PATCH);
           } else {
             optimized.unshift(CURSOR_HOME_PATCH);
           }
           optimized.push(this.altScreenParkPatch);
+        } else if (this.needsEraseBeforePaint) {
+          this.needsEraseBeforePaint = false;
+          if (hasDiff) {
+            optimized.unshift(ERASE_THEN_HOME_PATCH);
+          }
         }
         const decl = this.cursorDeclaration;
         const rect = decl !== null ? nodeCache.get(decl.node) : void 0;
@@ -63075,7 +63168,9 @@ var init_ink = __esm({
           return;
         }
         if (supportsExtendedKeys()) {
-          this.options.stdout.write(DISABLE_KITTY_KEYBOARD + ENABLE_KITTY_KEYBOARD + ENABLE_MODIFY_OTHER_KEYS);
+          this.options.stdout.write(
+            DISABLE_KITTY_KEYBOARD + (skipKittyKeyboardProtocol() ? "" : ENABLE_KITTY_KEYBOARD) + ENABLE_MODIFY_OTHER_KEYS
+          );
         }
         if (!this.altScreenActive) {
           return;
@@ -64091,6 +64186,7 @@ __export(entry_exports_exports, {
   ScrollBox: () => ScrollBox_default,
   Spacer: () => Spacer,
   Text: () => Text,
+  colorize: () => colorize,
   createRoot: () => createRoot,
   evictInkCaches: () => evictInkCaches,
   forceRedraw: () => forceRedraw,
@@ -64130,6 +64226,7 @@ var init_entry_exports = __esm({
     init_use_stdout();
     init_Ansi();
     init_cache_eviction();
+    init_colorize();
     init_AlternateScreen();
     init_Box();
     init_Link();
@@ -65539,7 +65636,7 @@ var init_paths = __esm({
 });
 
 // src/domain/slash.ts
-var TUI_SESSION_MODEL_FLAG, sessionScopedModelArg, looksLikeSlashCommand, INLINE_SLASH_RE, inlineSlashTrigger, parseSlashCommand, SLASH_SKILL_REF_RE, splitSlashSkillRefs, applyCompletion, completionToApplyOnSubmit;
+var TUI_SESSION_MODEL_FLAG, sessionScopedModelArg, looksLikeSlashCommand, INLINE_SLASH_RE, inlineSlashTrigger, parseSlashCommand, applyCompletion, completionToApplyOnSubmit;
 var init_slash = __esm({
   "src/domain/slash.ts"() {
     "use strict";
@@ -65562,23 +65659,6 @@ var init_slash = __esm({
     parseSlashCommand = (cmd) => {
       const [name = "", ...rest] = cmd.slice(1).split(/\s+/);
       return { arg: rest.join(" "), cmd, name: name.toLowerCase() };
-    };
-    SLASH_SKILL_REF_RE = /(?<=\s)\/[a-zA-Z][\w-]*(?![\w-]*\/)/g;
-    splitSlashSkillRefs = (text) => {
-      const out = [];
-      let last = 0;
-      for (const match of text.matchAll(SLASH_SKILL_REF_RE)) {
-        const start = match.index ?? 0;
-        if (start > last) {
-          out.push({ ref: false, text: text.slice(last, start) });
-        }
-        out.push({ ref: true, text: match[0] });
-        last = start + match[0].length;
-      }
-      if (last < text.length || !out.length) {
-        out.push({ ref: false, text: text.slice(last) });
-      }
-      return out;
     };
     applyCompletion = (value, rowText2, compReplace) => {
       const text = value[compReplace - 1] === "/" && rowText2.startsWith("/") ? rowText2.slice(1) : rowText2;
@@ -66466,6 +66546,26 @@ var init_rpc = __esm({
 import { copyFile, mkdir as mkdir2, readFile as readFile2, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir4 } from "node:os";
 import { join as join4 } from "node:path";
+function migrateLegacyBindings(keybindings) {
+  let migrated = 0;
+  const replacements = /* @__PURE__ */ new Map([
+    ["shift+enter", SHIFT_ENTER_SEQUENCE],
+    ["ctrl+enter", CTRL_ENTER_SEQUENCE],
+    ["cmd+enter", SUPER_ENTER_SEQUENCE]
+  ]);
+  for (let i = 0; i < keybindings.length; i++) {
+    const entry = keybindings[i];
+    if (!isKeybinding(entry)) {
+      continue;
+    }
+    const replacement = replacements.get(entry.key ?? "");
+    if (replacement && entry.command === "workbench.action.terminal.sendSequence" && entry.when === "terminalFocus" && entry.args?.text === LEGACY_MULTILINE_SEQUENCE) {
+      keybindings[i] = { ...entry, args: { text: replacement } };
+      migrated += 1;
+    }
+  }
+  return migrated;
+}
 function detectVSCodeLikeTerminal(env3 = process.env) {
   const askpass = env3["VSCODE_GIT_ASKPASS_MAIN"]?.toLowerCase() ?? "";
   if (env3["CURSOR_TRACE_ID"] || askpass.includes("cursor")) {
@@ -66635,6 +66735,7 @@ async function configureTerminalKeybindings(terminal, options) {
         };
       }
     }
+    const migrated = migrateLegacyBindings(keybindings);
     const targets = targetBindings(platform2);
     const conflicts = targets.filter(
       (target) => keybindings.some((existing) => isKeybinding(existing) && bindingsConflict(existing, target))
@@ -66653,21 +66754,28 @@ async function configureTerminalKeybindings(terminal, options) {
         added += 1;
       }
     }
-    if (!added) {
+    if (!added && !migrated) {
       return {
         success: true,
         message: `${meta.label} terminal keybindings already configured.`
       };
     }
-    if (hasExistingFile) {
+    if (hasExistingFile && (added || migrated)) {
       await backupFile(keybindingsFile, ops);
     }
     await ops.writeFile(keybindingsFile, `${JSON.stringify(keybindings, null, 2)}
 `, "utf8");
+    const parts = [];
+    if (added) {
+      parts.push(`Added ${added} ${meta.label} terminal keybinding${added === 1 ? "" : "s"}`);
+    }
+    if (migrated) {
+      parts.push(`migrated ${migrated} legacy binding${migrated === 1 ? "" : "s"} to CSI u encoding`);
+    }
     return {
       success: true,
       requiresRestart: true,
-      message: `Added ${added} ${meta.label} terminal keybinding${added === 1 ? "" : "s"} in ${keybindingsFile}`
+      message: `${parts.join(", ")} in ${keybindingsFile}`
     };
   } catch (error) {
     return {
@@ -66713,13 +66821,16 @@ async function shouldPromptForTerminalSetup(options) {
     return true;
   }
 }
-var DEFAULT_FILE_OPS, COPY_SEQUENCE, MULTILINE_SEQUENCE, TERMINAL_META, MAC_COPY_BINDING, BASE_BINDINGS, targetBindings, WHEN_TOKEN_RE;
+var DEFAULT_FILE_OPS, COPY_SEQUENCE, SHIFT_ENTER_SEQUENCE, CTRL_ENTER_SEQUENCE, SUPER_ENTER_SEQUENCE, LEGACY_MULTILINE_SEQUENCE, TERMINAL_META, MAC_COPY_BINDING, BASE_BINDINGS, targetBindings, WHEN_TOKEN_RE;
 var init_terminalSetup = __esm({
   "src/lib/terminalSetup.ts"() {
     "use strict";
     DEFAULT_FILE_OPS = { copyFile, mkdir: mkdir2, readFile: readFile2, writeFile: writeFile2 };
     COPY_SEQUENCE = "\x1B[99;13u";
-    MULTILINE_SEQUENCE = "\\\r\n";
+    SHIFT_ENTER_SEQUENCE = "\x1B[13;2u";
+    CTRL_ENTER_SEQUENCE = "\x1B[13;5u";
+    SUPER_ENTER_SEQUENCE = "\x1B[13;9u";
+    LEGACY_MULTILINE_SEQUENCE = "\\\r\n";
     TERMINAL_META = {
       vscode: { appName: "Code", label: "VS Code" },
       cursor: { appName: "Cursor", label: "Cursor" },
@@ -66736,19 +66847,19 @@ var init_terminalSetup = __esm({
         key: "shift+enter",
         command: "workbench.action.terminal.sendSequence",
         when: "terminalFocus",
-        args: { text: MULTILINE_SEQUENCE }
+        args: { text: SHIFT_ENTER_SEQUENCE }
       },
       {
         key: "ctrl+enter",
         command: "workbench.action.terminal.sendSequence",
         when: "terminalFocus",
-        args: { text: MULTILINE_SEQUENCE }
+        args: { text: CTRL_ENTER_SEQUENCE }
       },
       {
         key: "cmd+enter",
         command: "workbench.action.terminal.sendSequence",
         when: "terminalFocus",
-        args: { text: MULTILINE_SEQUENCE }
+        args: { text: SUPER_ENTER_SEQUENCE }
       },
       {
         key: "cmd+z",
@@ -66844,7 +66955,7 @@ var init_verbs = __esm({
 });
 
 // src/lib/text.ts
-var ESC2, BEL3, ANSI_CSI_RE, ANSI_CSI_WITH_CMD_RE, ANSI_INCOMPLETE_CSI_RE, ANSI_OSC_RE, ANSI_STRING_RE, ANSI_NON_CSI_ESC_SEQ_RE, ANSI_STRAY_ESC_RE, CONTROL_RE, WS_RE, stripAnsi2, sanitizeAnsiForRender, hasAnsi, compactPreview, estimateTokensRough, edgePreview, pasteTokenLabel, THINKING_STATUS_RE, THINKING_STATUS_CHUNK_RE, cleanThinkingText, THINKING_CLEAN_TAIL_BOUND, thinkingPreview, boundedLiveRenderText, boundedRenderText, countNewlines, stripTrailingPasteNewlines, toolTrailLabel, formatToolCall, buildToolTrailLine, verboseToolBlock, buildVerboseToolTrailLine, isToolTrailResultLine, parseToolTrailResultLine, splitToolDuration, isTransientTrailLine, sameToolTrailGroup, formatAbandonedClarify, flat, COMPACT_NUMBER, fmtK, pick, isPasteBackedText;
+var ESC2, BEL3, ANSI_CSI_RE, ANSI_CSI_WITH_CMD_RE, ANSI_INCOMPLETE_CSI_RE, ANSI_OSC_RE, ANSI_STRING_RE, ANSI_NON_CSI_ESC_SEQ_RE, ANSI_STRAY_ESC_RE, CONTROL_RE, WS_RE, stripAnsi2, sanitizeAnsiForRender, hasAnsi, compactPreview, estimateTokensRough, edgePreview, pasteTokenLabel, THINKING_STATUS_RE, THINKING_STATUS_CHUNK_RE, cleanThinkingText, THINKING_CLEAN_TAIL_BOUND, thinkingPreview, boundedLiveRenderText, boundedRenderText, countNewlines, stripTrailingPasteNewlines, toolTrailLabel, formatToolCall, buildToolTrailLine, verboseToolBlock, buildVerboseToolTrailLine, isToolTrailResultLine, parseToolTrailResultLine, splitToolDuration, isTransientTrailLine, sameToolTrailGroup, formatAbandonedClarify, formatAbandonedClarifyBatch, clarifyBatchRevisitState, flat, COMPACT_NUMBER, fmtK, pick, isPasteBackedText;
 var init_text = __esm({
   "src/lib/text.ts"() {
     "use strict";
@@ -66982,6 +67093,23 @@ ${boundedLiveRenderText(body, {
       const head = `ask ${question.trim()}`;
       const opts = (choices ?? []).map((c, i) => `  ${i + 1}. ${c}`);
       return [head, ...opts, `  (${reason} \u2014 no selection)`].join("\n");
+    };
+    formatAbandonedClarifyBatch = (questions, answers, reason) => {
+      const lines = questions.map((q) => {
+        const answer = answers[q.qid];
+        return answer ? `  \u2713 ${q.question} \u2192 ${answer}` : `  \xB7 ${q.question} (no answer)`;
+      });
+      return [`ask (${questions.length} questions)`, ...lines, `  (${reason})`].join("\n");
+    };
+    clarifyBatchRevisitState = (choices, answer) => {
+      if (answer === void 0 || answer === "") {
+        return { custom: "", sel: 0 };
+      }
+      const choiceIndex = choices.indexOf(answer);
+      if (choiceIndex >= 0) {
+        return { custom: "", sel: choiceIndex };
+      }
+      return { custom: answer, sel: choices.length > 0 ? choices.length : 0 };
     };
     flat = (r) => Object.values(r).flat();
     COMPACT_NUMBER = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1, notation: "compact" });
@@ -69595,7 +69723,7 @@ function createGatewayEventHandler(ctx) {
     persistedAbandonedClarify.add(clarify.requestId);
     appendMessage({
       role: "system",
-      text: formatAbandonedClarify(clarify.question, clarify.choices, "timed out")
+      text: clarify.questions?.length ? formatAbandonedClarifyBatch(clarify.questions, clarify.answers ?? {}, "timed out") : formatAbandonedClarify(clarify.question, clarify.choices, "timed out")
     });
     patchOverlayState({ clarify: null });
   };
@@ -70071,12 +70199,29 @@ function createGatewayEventHandler(ctx) {
         }
         return;
       }
-      case "clarify.request":
+      case "clarify.request": {
+        const batch2 = (ev.payload.questions ?? []).filter((q) => typeof q?.qid === "string" && q.qid && typeof q?.question === "string" && q.question.trim()).map((q) => ({
+          choices: q.choices && q.choices.length > 0 ? q.choices : null,
+          multiSelect: q.multi_select === true,
+          qid: q.qid,
+          question: q.question.trim()
+        }));
         patchOverlayState({
-          clarify: { choices: ev.payload.choices, question: ev.payload.question, requestId: ev.payload.request_id }
+          clarify: batch2.length ? {
+            answers: ev.payload.answers ?? {},
+            choices: null,
+            question: "",
+            questions: batch2,
+            requestId: ev.payload.request_id
+          } : {
+            choices: ev.payload.choices ?? null,
+            question: ev.payload.question ?? "",
+            requestId: ev.payload.request_id
+          }
         });
         setStatus("waiting for input\u2026");
         return;
+      }
       case "approval.request": {
         const description = String(ev.payload.description ?? "dangerous command");
         const allowPermanent = ev.payload.allow_permanent !== false;
@@ -70460,11 +70605,11 @@ var init_hotkeys = __esm({
     paste = isMac ? "Cmd" : "Alt";
     copyHotkeys = isMac ? [
       ["Cmd+C", "copy selection"],
-      ["Ctrl+C", "interrupt / clear draft / exit"]
+      ["Ctrl+C", "clear draft / interrupt / exit"]
     ] : isRemoteShell() ? [
       ["Cmd+C", "copy selection when forwarded by the terminal"],
-      ["Ctrl+C", "copy selection / interrupt / clear draft / exit"]
-    ] : [["Ctrl+C", "copy selection / interrupt / clear draft / exit"]];
+      ["Ctrl+C", "copy selection / clear draft / interrupt / exit"]
+    ] : [["Ctrl+C", "copy selection / clear draft / interrupt / exit"]];
     HOTKEYS = [
       ...copyHotkeys,
       [action + "+D", "exit"],
@@ -76619,6 +76764,15 @@ function handleIdleHotkeyExit(actions, dashboardTuiMode = DASHBOARD_TUI_MODE, re
   }
   return actions.die();
 }
+function resolveCtrlCComposerAction(opts) {
+  if (opts.hasDraft) {
+    return "clear";
+  }
+  if (opts.busy && opts.hasSession) {
+    return "interrupt";
+  }
+  return "exit";
+}
 function shouldFallThroughForScroll(key) {
   if (key.wheelUp || key.wheelDown) {
     return true;
@@ -76943,16 +77097,21 @@ function useInputHandlers(ctx) {
       return patchOverlayState({ modelPicker: true });
     }
     if (key.ctrl && ch.toLowerCase() === "c") {
-      if (live.busy && live.sid) {
+      const ctrlC = resolveCtrlCComposerAction({
+        busy: live.busy,
+        hasDraft: Boolean(cState.input || cState.inputBuf.length),
+        hasSession: Boolean(live.sid)
+      });
+      if (ctrlC === "clear") {
+        return cActions.clearIn();
+      }
+      if (ctrlC === "interrupt" && live.sid) {
         return turnController.interruptTurn({
           appendMessage: actions.appendMessage,
           gw: gateway.gw,
           sid: live.sid,
           sys: actions.sys
         });
-      }
-      if (cState.input || cState.inputBuf.length) {
-        return cActions.clearIn();
       }
       return handleIdleHotkeyExit(actions, DASHBOARD_TUI_MODE, () => {
         gateway.gw.publishLocalEvent({
@@ -78225,9 +78384,48 @@ function useMainApp(gw2) {
         } else {
           appendMessage({
             role: "system",
-            text: formatAbandonedClarify(clarify.question, clarify.choices, "cancelled")
+            text: clarify.questions?.length ? formatAbandonedClarifyBatch(clarify.questions, clarify.answers ?? {}, "cancelled") : formatAbandonedClarify(clarify.question, clarify.choices, "cancelled")
           });
         }
+        patchOverlayState({ clarify: null });
+      });
+    },
+    [appendMessage, overlay.clarify, rpc]
+  );
+  const answerClarifyQuestion = (0, import_react58.useCallback)(
+    (qid, answer) => {
+      const clarify = overlay.clarify;
+      if (!clarify?.questions?.length) {
+        return;
+      }
+      rpc("clarify.respond", {
+        answer,
+        question_id: qid,
+        request_id: clarify.requestId
+      }).then((r) => {
+        if (!r) {
+          return;
+        }
+        const answers = { ...clarify.answers ?? {}, [qid]: answer };
+        if ((r.remaining ?? []).length > 0) {
+          patchOverlayState({ clarify: { ...clarify, answers } });
+          return;
+        }
+        const label = toolTrailLabel("clarify");
+        turnController.turnTools = turnController.turnTools.filter((line) => !sameToolTrailGroup(label, line));
+        patchTurnState({ turnTrail: turnController.turnTools });
+        turnController.persistedToolLabels.add(label);
+        appendMessage({
+          kind: "trail",
+          role: "system",
+          text: "",
+          tools: [buildToolTrailLine("clarify", `${clarify.questions.length} questions`)]
+        });
+        appendMessage({
+          role: "user",
+          text: clarify.questions.map((q) => `${q.question} \u2192 ${answers[q.qid]?.trim() ? answers[q.qid] : "(skipped)"}`).join("\n")
+        });
+        patchUiState({ status: "running\u2026" });
         patchOverlayState({ clarify: null });
       });
     },
@@ -78510,6 +78708,7 @@ function useMainApp(gw2) {
       closeLiveSession,
       answerApproval,
       answerClarify,
+      answerClarifyQuestion,
       answerSecret,
       answerSudo,
       clearSelection: clearSelection2,
@@ -78531,6 +78730,7 @@ function useMainApp(gw2) {
     [
       answerApproval,
       answerClarify,
+      answerClarifyQuestion,
       answerSecret,
       answerSudo,
       clearSelection2,
@@ -79878,7 +80078,10 @@ var init_model_search_text = __esm({
   "src/lib/model-search-text.ts"() {
     "use strict";
     MODEL_SEARCH_ALIASES = {
-      k3: ["kimi-k3", "kimi"]
+      k3: ["kimi-k3", "kimi"],
+      // OpenCode Zen serves the "Ox Alpha" stealth model under an opaque
+      // preview slug; let users find it by its public codename.
+      "x-preview-f-free": ["ox-alpha", "ox"]
     };
   }
 });
@@ -80382,6 +80585,56 @@ var init_modelPicker = __esm({
   }
 });
 
+// src/domain/composerHighlights.ts
+var slashRe, atRe, tokenRe, matchSpans, splitComposerHighlights, highlightMask, highlightsStable;
+var init_composerHighlights = __esm({
+  "src/domain/composerHighlights.ts"() {
+    "use strict";
+    init_paste();
+    slashRe = () => /(?<=^|\s)(?:\/[a-zA-Z][\w-]*(?![\w-]*\/)|\/$)/g;
+    atRe = () => /(?<=^|\s)@(?:[\w-]+:(?:`[^`\n]*`?|"[^"\n]*"?|'[^'\n]*'?|\S*)|\S*)/g;
+    tokenRe = () => new RegExp(PASTE_SNIPPET_RE.source, "g");
+    matchSpans = (text, re) => [...text.matchAll(re)].filter((m) => m[0]).map((m) => ({ end: (m.index ?? 0) + m[0].length, start: m.index ?? 0 }));
+    splitComposerHighlights = (text) => {
+      const spans = [...matchSpans(text, tokenRe()), ...matchSpans(text, atRe()), ...matchSpans(text, slashRe())].sort((a, b) => a.start - b.start).reduce((kept, span) => {
+        if (!kept.some((prev) => span.start < prev.end && span.end > prev.start)) {
+          kept.push(span);
+        }
+        return kept;
+      }, []);
+      const out = [];
+      let last = 0;
+      for (const span of spans) {
+        if (span.start > last) {
+          out.push({ ref: false, text: text.slice(last, span.start) });
+        }
+        out.push({ ref: true, text: text.slice(span.start, span.end) });
+        last = span.end;
+      }
+      if (last < text.length || !out.length) {
+        out.push({ ref: false, text: text.slice(last) });
+      }
+      return out;
+    };
+    highlightMask = (text) => {
+      const mask = new Array(text.length).fill(false);
+      let offset = 0;
+      for (const segment of splitComposerHighlights(text)) {
+        if (segment.ref) {
+          mask.fill(true, offset, offset + segment.text.length);
+        }
+        offset += segment.text.length;
+      }
+      return mask;
+    };
+    highlightsStable = (prev, next) => {
+      const before = highlightMask(prev);
+      const after = highlightMask(next);
+      return before.slice(0, Math.min(before.length, after.length)).every((on2, i) => on2 === after[i]);
+    };
+  }
+});
+
 // src/components/textInput.tsx
 function graphemeStops(s) {
   const hit = stopCache.get(s);
@@ -80467,6 +80720,12 @@ function shouldPreserveCtrlJNewline(env3 = process.env) {
     return true;
   }
   return (env3.WSL_DISTRO_NAME ?? "").toLowerCase().includes("microsoft");
+}
+function shouldInsertNewlineOnReturn(key, sequence = "") {
+  if (key.shift || key.ctrl || (isMac ? isActionMod(key) : key.meta)) {
+    return true;
+  }
+  return sequence === "\n" && (isMac || shouldPreserveCtrlJNewline());
 }
 function prevPos(s, p) {
   const pos = snapPos(s, p);
@@ -80617,26 +80876,34 @@ function supportsFastEchoTerminal(env3 = process.env) {
   }
   return true;
 }
-function renderWithCursor(value, cursor) {
-  const pos = Math.max(0, Math.min(cursor, value.length));
-  let out = "", done = false;
+function paintHighlights(value, accentOpen, mask, offset = 0) {
+  if (!accentOpen || !mask) {
+    return value;
+  }
+  let out = "";
+  let on2 = false;
   for (const { segment, index } of seg2().segment(value)) {
-    if (!done && index >= pos) {
-      out += invert(index === pos && segment !== "\n" ? segment : " ");
-      done = true;
-      if (index === pos && segment !== "\n") {
-        continue;
-      }
+    const want = !!mask[offset + index];
+    if (want !== on2) {
+      out += want ? accentOpen : `${ESC4}[39m`;
+      on2 = want;
     }
     out += segment;
   }
-  return done ? out : out + invert(" ");
+  return on2 ? `${out}${ESC4}[39m` : out;
 }
-function renderWithSelection(value, start, end) {
+function renderWithCursor(value, cursor, accentOpen = "", mask = null) {
+  const pos = Math.max(0, Math.min(cursor, value.length));
+  const under = [...seg2().segment(value.slice(pos))][0]?.segment;
+  const cell = under && under !== "\n" ? under : " ";
+  const tail = under && under !== "\n" ? pos + under.length : pos;
+  return paintHighlights(value.slice(0, pos), accentOpen, mask) + invert(cell) + paintHighlights(value.slice(tail), accentOpen, mask, tail);
+}
+function renderWithSelection(value, start, end, accentOpen = "", mask = null) {
   if (start >= end) {
-    return value;
+    return paintHighlights(value, accentOpen, mask);
   }
-  return value.slice(0, start) + invert(value.slice(start, end) || " ") + value.slice(end);
+  return paintHighlights(value.slice(0, start), accentOpen, mask) + invert(paintHighlights(value.slice(start, end), accentOpen, mask, start) || " ") + paintHighlights(value.slice(end), accentOpen, mask, end);
 }
 function useFwdDelete(active) {
   const ref = (0, import_react66.useRef)(false);
@@ -80666,6 +80933,7 @@ function TextInput({
   voiceRecordKey = DEFAULT_VOICE_RECORD_KEY,
   placeholder = "",
   placeholderColor,
+  accentColor,
   color,
   focus = true
 }) {
@@ -80724,18 +80992,20 @@ function TextInput({
     };
   }, [hideHardwareCursor, stdout]);
   const nativeCursor = focus && termFocus && !selected && !!stdout?.isTTY;
+  const accentOpen = mask ? "" : fgSeq(accentColor);
+  const highlights = (0, import_react66.useMemo)(() => accentOpen ? highlightMask(display) : null, [accentOpen, display]);
   const rendered = (0, import_react66.useMemo)(() => {
     if (!focus) {
-      return display || colorizeHint(placeholder, placeholderColor);
+      return display ? paintHighlights(display, accentOpen, highlights) : colorizeHint(placeholder, placeholderColor);
     }
     if (!display && placeholder) {
       return hintCursorCell(placeholder[0] ?? " ", placeholderColor) + colorizeHint(placeholder.slice(1), placeholderColor);
     }
     if (selected) {
-      return renderWithSelection(display, selected.start, selected.end);
+      return renderWithSelection(display, selected.start, selected.end, accentOpen, highlights);
     }
-    return nativeCursor ? display || " " : renderWithCursor(display, cur);
-  }, [cur, display, focus, nativeCursor, placeholder, placeholderColor, selected]);
+    return nativeCursor ? paintHighlights(display, accentOpen, highlights) || " " : renderWithCursor(display, cur, accentOpen, highlights);
+  }, [accentOpen, cur, display, focus, highlights, nativeCursor, placeholder, placeholderColor, selected]);
   (0, import_react66.useEffect)(() => {
     const ownEcho = self2.current && value === vRef.current;
     self2.current = false;
@@ -80847,8 +81117,12 @@ function TextInput({
     }, FRAME_BATCH_MS);
   };
   const canFastEchoBase = () => supportsFastEchoTerminal() && focus && termFocus && !selected && !mask && !!stdout?.isTTY;
-  const canFastAppend = (current, cursor, text) => canFastEchoBase() && canFastAppendShape(current, cursor, text, columns, lineWidthRef.current);
-  const canFastBackspace = (current, cursor) => !inkRepaintedRef.current && canFastEchoBase() && canFastBackspaceShape(current, cursor, columns);
+  const canFastAppend = (current, cursor, text) => canFastEchoBase() && canFastAppendShape(current, cursor, text, columns, lineWidthRef.current) && // Typing can RE-COLOR cells already on screen: `]` closing a `[[ token ]]`,
+  // or a second `/` demoting `/usr` to a path. The bypass only writes the new
+  // cells, so anything that repaints old ones must take the Ink path.
+  (!accentOpen || highlightsStable(current, current.slice(0, cursor) + text + current.slice(cursor)));
+  const canFastBackspace = (current, cursor) => !inkRepaintedRef.current && canFastEchoBase() && canFastBackspaceShape(current, cursor, columns) && // Deleting can re-color survivors too (erasing `]` re-opens the token).
+  (!accentOpen || highlightsStable(current, current.slice(0, prevPos(current, cursor)) + current.slice(cursor)));
   const commit = (next, nextCur, track = true, syncParent = true, syncLocal = true, nextLineWidth) => {
     const prev = vRef.current;
     const c = snapPos(next, nextCur);
@@ -81075,8 +81349,8 @@ function TextInput({
         const range2 = selRange();
         const pending = valueForReturnSubmit(vRef.current, curRef.current, inp, range2);
         const sequence = event.keypress.sequence;
-        const preserveBareLineFeed = shouldPreserveCtrlJNewline() && sequence === "\n";
-        if (k.shift || k.ctrl || preserveBareLineFeed || (isMac ? isActionMod(k) : k.meta)) {
+        const insertNewline = shouldInsertNewlineOnReturn(k, sequence ?? "");
+        if (insertNewline) {
           commit(ins(pending.value, pending.cursor, "\n"), pending.cursor + 1);
         } else {
           cbSubmit.current?.(pending.value);
@@ -81257,7 +81531,7 @@ function TextInput({
             c = inserted.cursor;
             if (simpleAppend) {
               const effect = fastAppendEffect(preInsertValue, preInsertCursor, text);
-              stdout.write(colorizeEcho(effect.write, color));
+              stdout.write(colorizeEcho(effect.write, highlightMask(v)[preInsertCursor] ? accentColor : color));
               inkRepaintedRef.current = false;
               if (inkRepaintResetTimer.current) {
                 clearTimeout(inkRepaintResetTimer.current);
@@ -81341,20 +81615,32 @@ function decideRightClickAction(value, range) {
   }
   return { action: "paste" };
 }
-var import_react66, import_jsx_runtime35, ink, Box2, Text2, useStdin2, useInput2, useStdout2, stringWidth3, useCursorAdvance2, useDeclaredCursor2, useTerminalFocus2, ESC4, INV, INV_OFF, FWD_DEL_RE, PRINTABLE, BRACKET_PASTE, FRAME_BATCH_MS, MULTI_CLICK_MS, invert, HINT_FALLBACK, hintRgb, colorizeHint, colorizeEcho, hintCursorCell, _seg2, seg2, STOP_CACHE_MAX, stopCache, shouldRouteMultiCharInputAsPaste, ASCII_PRINTABLE_RE, isPasteResultPromise, shouldPassThroughToGlobalHandler;
+var import_react66, import_jsx_runtime35, ink, Box2, Text2, useStdin2, useInput2, useStdout2, stringWidth3, colorize2, useCursorAdvance2, useDeclaredCursor2, useTerminalFocus2, ESC4, INV, INV_OFF, FWD_DEL_RE, PRINTABLE, BRACKET_PASTE, FRAME_BATCH_MS, MULTI_CLICK_MS, invert, HINT_FALLBACK, hintRgb, hintHex, colorizeHint, fgSeq, colorizeEcho, hintCursorCell, _seg2, seg2, STOP_CACHE_MAX, stopCache, shouldRouteMultiCharInputAsPaste, ASCII_PRINTABLE_RE, isPasteResultPromise, shouldPassThroughToGlobalHandler;
 var init_textInput = __esm({
   "src/components/textInput.tsx"() {
     "use strict";
     init_entry_exports();
     import_react66 = __toESM(require_react(), 1);
     init_inputSelectionStore();
+    init_composerHighlights();
     init_clipboard();
     init_inputMetrics();
     init_platform();
     init_termux();
     import_jsx_runtime35 = __toESM(require_jsx_runtime(), 1);
     ink = entry_exports_exports;
-    ({ Box: Box2, Text: Text2, useStdin: useStdin2, useInput: useInput2, useStdout: useStdout2, stringWidth: stringWidth3, useCursorAdvance: useCursorAdvance2, useDeclaredCursor: useDeclaredCursor2, useTerminalFocus: useTerminalFocus2 } = ink);
+    ({
+      Box: Box2,
+      Text: Text2,
+      useStdin: useStdin2,
+      useInput: useInput2,
+      useStdout: useStdout2,
+      stringWidth: stringWidth3,
+      colorize: colorize2,
+      useCursorAdvance: useCursorAdvance2,
+      useDeclaredCursor: useDeclaredCursor2,
+      useTerminalFocus: useTerminalFocus2
+    } = ink);
     ESC4 = "\x1B";
     INV = `${ESC4}[7m`;
     INV_OFF = `${ESC4}[27m`;
@@ -81369,15 +81655,24 @@ var init_textInput = __esm({
       const n = parseInt(/^#([0-9a-f]{6})$/i.exec(hex2 ?? "")?.[1] ?? HINT_FALLBACK.slice(1), 16);
       return [n >> 16 & 255, n >> 8 & 255, n & 255];
     };
-    colorizeHint = (s, hex2) => {
-      const [r, g, b] = hintRgb(hex2);
-      return `${ESC4}[38;2;${r};${g};${b}m${s}${ESC4}[39m`;
+    hintHex = (hex2) => /^#[0-9a-f]{6}$/i.test(hex2 ?? "") ? hex2 : HINT_FALLBACK;
+    colorizeHint = (s, hex2) => colorize2(s, hintHex(hex2), "foreground");
+    fgSeq = (tone) => {
+      const value = (tone ?? "").trim();
+      if (!value) {
+        return "";
+      }
+      const [open = ""] = colorize2("\0", value, "foreground").split("\0");
+      return open;
     };
-    colorizeEcho = (s, hex2) => /^#[0-9a-f]{6}$/i.test(hex2 ?? "") ? `${ESC4}[38;2;${hintRgb(hex2).join(";")}m${s}${ESC4}[39m` : s;
+    colorizeEcho = (s, hex2) => {
+      const open = fgSeq(hex2);
+      return open ? `${open}${s}${ESC4}[39m` : s;
+    };
     hintCursorCell = (ch, hex2) => {
       const [r, g, b] = hintRgb(hex2);
-      const ink3 = 0.2126 * r + 0.7152 * g + 0.0722 * b > 140 ? "0;0;0" : "255;255;255";
-      return `${ESC4}[48;2;${r};${g};${b}m${ESC4}[38;2;${ink3}m${ch}${ESC4}[39m${ESC4}[49m`;
+      const ink3 = 0.2126 * r + 0.7152 * g + 0.0722 * b > 140 ? "#000000" : "#ffffff";
+      return colorize2(colorize2(ch, ink3, "foreground"), hintHex(hex2), "background");
     };
     _seg2 = null;
     seg2 = () => _seg2 ??= new Intl.Segmenter(void 0, { granularity: "grapheme" });
@@ -83041,24 +83336,105 @@ function ApprovalPrompt({ cols = 80, onChoice, req, t }) {
     ] })
   ] });
 }
-function ClarifyPrompt({ cols = 80, onAnswer, onCancel, req, t }) {
+function ClarifyPrompt({ cols = 80, onAnswer, onCancel, onQuestionAnswer, req, t }) {
   const [sel, setSel] = (0, import_react74.useState)(0);
   const [custom, setCustom] = (0, import_react74.useState)("");
   const [typing, setTyping] = (0, import_react74.useState)(false);
   const choices = req.choices ?? [];
+  const batch2 = req.questions ?? [];
+  const isBatch = batch2.length > 0;
+  const answers = req.answers ?? {};
+  const firstUnanswered = batch2.findIndex((q) => answers[q.qid] === void 0);
+  const [active, setActive] = (0, import_react74.useState)(Math.max(0, firstUnanswered));
+  const moveActive = (delta) => {
+    const next = (active + delta + batch2.length) % batch2.length;
+    const question = batch2[next];
+    const restored = clarifyBatchRevisitState(question?.choices ?? [], question ? answers[question.qid] : void 0);
+    setActive(next);
+    setSel(restored.sel);
+    setCustom(restored.custom);
+    setTyping(false);
+  };
+  (0, import_react74.useEffect)(() => {
+    if (!isBatch) {
+      return;
+    }
+    const current = batch2[active];
+    if (current && answers[current.qid] === void 0) {
+      return;
+    }
+    const next = batch2.findIndex((q) => answers[q.qid] === void 0);
+    if (next >= 0) {
+      setActive(next);
+      setSel(0);
+      setCustom("");
+      setTyping(false);
+    }
+  }, [req.answers]);
   const heading = /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(Text, { bold: true, children: [
     /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(Text, { color: t.color.accent, children: "ask" }),
     /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(Text, { color: t.color.text, children: [
       " ",
-      req.question
+      isBatch ? `${batch2.length} questions` : req.question
     ] })
   ] });
+  const activeQuestion = isBatch ? batch2[active] : void 0;
+  const activeChoices = activeQuestion ? activeQuestion.choices ?? [] : choices;
+  const answeredCount = isBatch ? batch2.filter((q) => answers[q.qid] !== void 0).length : 0;
+  const remainingCount = isBatch ? batch2.length - answeredCount : 0;
+  const lockActive = (value) => {
+    if (activeQuestion) {
+      onQuestionAnswer?.(activeQuestion.qid, value);
+      setSel(0);
+      setCustom("");
+      setTyping(false);
+    }
+  };
   use_input_default((ch, key) => {
     if (key.escape) {
-      typing && choices.length ? setTyping(false) : onCancel();
+      if (typing) {
+        setTyping(false);
+        return;
+      }
+      onCancel();
       return;
     }
-    if (typing || !choices.length) {
+    if (typing) {
+      return;
+    }
+    if (isBatch) {
+      if (key.tab) {
+        moveActive(key.shift ? -1 : 1);
+        return;
+      }
+      if (!activeQuestion) {
+        return;
+      }
+      if (activeChoices.length === 0) {
+        setTyping(true);
+        return;
+      }
+      if (key.upArrow && sel > 0) {
+        setSel((s) => s - 1);
+      }
+      if (key.downArrow && sel < activeChoices.length) {
+        setSel((s) => s + 1);
+      }
+      if (key.return) {
+        if (sel === activeChoices.length) {
+          setTyping(true);
+        } else if (activeChoices[sel]) {
+          lockActive(activeChoices[sel]);
+        }
+        return;
+      }
+      const n2 = parseInt(ch);
+      if (n2 >= 1 && n2 <= activeChoices.length) {
+        lockActive(activeChoices[n2 - 1]);
+      }
+      return;
+    }
+    if (!choices.length) {
       return;
     }
     if (key.upArrow && sel > 0) {
@@ -83075,6 +83451,54 @@ function ClarifyPrompt({ cols = 80, onAnswer, onCancel, req, t }) {
       onAnswer(choices[n - 1]);
     }
   });
+  if (isBatch) {
+    const hint = typing ? `Enter ${remainingCount === 1 ? "confirm and continue" : "lock answer"} \xB7 Esc back` : `\u2191/\u2193 select \xB7 Enter ${remainingCount === 1 ? "confirm and continue" : "lock answer"} \xB7 Tab/Shift+Tab switch question \xB7 Esc/Ctrl+C cancel`;
+    return /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(Box_default, { flexDirection: "column", children: [
+      heading,
+      batch2.map((q, i) => {
+        const answer = answers[q.qid];
+        const isActive = i === active;
+        const marker = answer !== void 0 ? "\u2713" : isActive ? "\u25B8" : "\xB7";
+        return /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(Box_default, { flexDirection: "column", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(Text, { children: /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(Text, { bold: isActive, color: isActive ? t.color.text : t.color.muted, children: [
+            marker,
+            " ",
+            q.question
+          ] }) }),
+          answer !== void 0 ? (
+            // The locked answer on its own line, in the ok color, so the
+            // current answers stay readable while Tab walks the list.
+            /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(Box_default, { paddingLeft: 2, children: /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(Text, { color: answer ? t.color.ok : t.color.muted, italic: !answer, children: answer || "(skipped)" }) })
+          ) : null,
+          isActive ? typing || activeChoices.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(Box_default, { paddingLeft: 2, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(Text, { color: t.color.label, children: "> " }),
+            /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(
+              TextInput,
+              {
+                color: t.color.text,
+                columns: Math.max(20, cols - 8),
+                onChange: setCustom,
+                onSubmit: lockActive,
+                value: custom
+              }
+            )
+          ] }) : /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(Box_default, { flexDirection: "column", paddingLeft: 2, children: [...activeChoices, "Other (type your answer)"].map((c, ci) => /* @__PURE__ */ (0, import_jsx_runtime41.jsx)(Text, { children: /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(Text, { color: t.color.muted, ...chipRowProps(t, sel === ci), children: [
+            sel === ci ? "\u25B8 " : "  ",
+            ci + 1,
+            ". ",
+            c
+          ] }) }, ci)) }) : null
+        ] }, q.qid);
+      }),
+      /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(Text, { color: t.color.muted, children: [
+        answeredCount,
+        "/",
+        batch2.length,
+        " answered \xB7 ",
+        hint
+      ] })
+    ] });
+  }
   if (typing || !choices.length) {
     return /* @__PURE__ */ (0, import_jsx_runtime41.jsxs)(Box_default, { flexDirection: "column", children: [
       heading,
@@ -83162,6 +83586,7 @@ var init_prompts = __esm({
     init_entry_exports();
     import_react74 = __toESM(require_react(), 1);
     init_platform();
+    init_text();
     init_overlayPrimitives();
     init_textInput();
     import_jsx_runtime41 = __toESM(require_jsx_runtime(), 1);
@@ -84054,6 +84479,7 @@ function PromptZone({
   cols,
   onApprovalChoice,
   onClarifyAnswer,
+  onClarifyQuestionAnswer,
   onSecretSubmit,
   onSudoSubmit
 }) {
@@ -84092,6 +84518,7 @@ function PromptZone({
         cols,
         onAnswer: onClarifyAnswer,
         onCancel: () => onClarifyAnswer(""),
+        onQuestionAnswer: onClarifyQuestionAnswer,
         req: overlay.clarify,
         t: theme
       }
@@ -84298,7 +84725,7 @@ function parseRichMarkup(markup) {
   }
   return lines;
 }
-var RICH_RE, LOGO_ART, CADUCEUS_ART, LOGO_GRADIENT, CADUC_GRADIENT, colorize2, LOGO_WIDTH, CADUCEUS_WIDTH, logo, caduceus, artWidth;
+var RICH_RE, LOGO_ART, CADUCEUS_ART, LOGO_GRADIENT, CADUC_GRADIENT, colorize3, LOGO_WIDTH, CADUCEUS_WIDTH, logo, caduceus, artWidth;
 var init_banner = __esm({
   "src/banner.ts"() {
     "use strict";
@@ -84330,14 +84757,14 @@ var init_banner = __esm({
     ];
     LOGO_GRADIENT = [0, 0, 1, 1, 2, 2];
     CADUC_GRADIENT = [2, 2, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 3];
-    colorize2 = (art, gradient, c) => {
+    colorize3 = (art, gradient, c) => {
       const p = [c.primary, c.accent, c.border, c.muted];
       return art.map((text, i) => [p[gradient[i]] ?? c.muted, text]);
     };
     LOGO_WIDTH = Math.max(...LOGO_ART.map((line) => line.length));
     CADUCEUS_WIDTH = Math.max(...CADUCEUS_ART.map((line) => line.length));
-    logo = (c, customLogo) => customLogo ? parseRichMarkup(customLogo) : colorize2(LOGO_ART, LOGO_GRADIENT, c);
-    caduceus = (c, customHero) => customHero ? parseRichMarkup(customHero) : colorize2(CADUCEUS_ART, CADUC_GRADIENT, c);
+    logo = (c, customLogo) => customLogo ? parseRichMarkup(customLogo) : colorize3(LOGO_ART, LOGO_GRADIENT, c);
+    caduceus = (c, customHero) => customHero ? parseRichMarkup(customHero) : colorize3(CADUCEUS_ART, CADUC_GRADIENT, c);
     artWidth = (lines) => lines.reduce((m, [, t]) => Math.max(m, t.length), 0);
   }
 });
@@ -88180,10 +88607,10 @@ var init_messageLine = __esm({
     init_env();
     init_limits();
     init_blockLayout();
+    init_composerHighlights();
     init_details();
     init_messages2();
     init_roles();
-    init_slash();
     init_inputMetrics();
     init_text();
     init_markdown();
@@ -88320,7 +88747,7 @@ var init_messageLine = __esm({
           ] });
         }
         if (msg.role === "user") {
-          const segments = splitSlashSkillRefs(msg.text);
+          const segments = splitComposerHighlights(msg.text);
           return /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(Text, { ...body ? { color: body } : {}, children: segments.map(
             (segment, i) => segment.ref ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(Text, { color: t.color.accent, children: segment.text }, i) : segment.text
           ) });
@@ -88855,6 +89282,7 @@ var init_appLayout = __esm({
                       /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(Box_default, { flexGrow: 0, flexShrink: 0, height: inputHeight, width: inputColumns, children: /* @__PURE__ */ (0, import_jsx_runtime57.jsx)(
                         TextInput,
                         {
+                          accentColor: ui.theme.color.accent,
                           color: ui.theme.color.text,
                           columns: inputColumns,
                           mouseApiRef: inputMouseRef,
@@ -88965,6 +89393,7 @@ var init_appLayout = __esm({
                 cols: composer.cols,
                 onApprovalChoice: actions.answerApproval,
                 onClarifyAnswer: actions.answerClarify,
+                onClarifyQuestionAnswer: actions.answerClarifyQuestion,
                 onSecretSubmit: actions.answerSecret,
                 onSudoSubmit: actions.answerSudo
               }
@@ -89114,6 +89543,10 @@ var WS_CONNECTING = 0;
 var WS_OPEN = 1;
 var WS_CLOSING = 2;
 var WS_CLOSED = 3;
+var WS_HEARTBEAT_INTERVAL_MS = 15e3;
+var WS_HEARTBEAT_DEAD_MS = 45e3;
+var RECONNECT_BASE_MS = 1e3;
+var RECONNECT_MAX_MS = 3e4;
 var getWebSocketCtor = () => typeof WebSocket === "undefined" ? import_undici.WebSocket : WebSocket;
 var truncateLine = (line) => line.length > MAX_LOG_LINE_BYTES ? `${line.slice(0, MAX_LOG_LINE_BYTES)}\u2026 [truncated ${line.length} bytes]` : line;
 var describeChild = (proc) => {
@@ -89191,6 +89624,15 @@ var GatewayClient = class extends EventEmitter {
   drainGeneration = 0;
   stdoutRl = null;
   stderrRl = null;
+  heartbeatTimer = null;
+  reconnectTimer = null;
+  reconnectAttempts = 0;
+  lastActivityAt = 0;
+  heartbeatSeq = 0;
+  heartbeatPendingId = null;
+  heartbeatSentAt = 0;
+  // Set on kill() so we never auto-reconnect after an intentional shutdown.
+  disposed = false;
   constructor() {
     super();
     this.setMaxListeners(0);
@@ -89201,6 +89643,9 @@ var GatewayClient = class extends EventEmitter {
       if (this.readyTimer) {
         clearTimeout(this.readyTimer);
         this.readyTimer = null;
+      }
+      if (ev.payload?.heartbeat && this.ws?.readyState === WS_OPEN) {
+        this.startHeartbeat(this.ws);
       }
     }
     if (this.subscribed) {
@@ -89230,6 +89675,83 @@ var GatewayClient = class extends EventEmitter {
       ws?.close();
     } catch {
     }
+  }
+  startHeartbeat(ws) {
+    this.stopHeartbeat();
+    this.lastActivityAt = Date.now();
+    this.heartbeatPendingId = null;
+    this.heartbeatSentAt = 0;
+    this.heartbeatTimer = setInterval(() => {
+      if (this.ws !== ws || ws.readyState !== WS_OPEN) {
+        return;
+      }
+      const now2 = Date.now();
+      if (this.heartbeatPendingId && now2 - this.heartbeatSentAt > WS_HEARTBEAT_DEAD_MS) {
+        this.lifecycle("[lifecycle] websocket silent drop detected (heartbeat ack timeout); forcing reconnect");
+        this.stopHeartbeat();
+        try {
+          ws.close();
+        } catch {
+        }
+        return;
+      }
+      if (this.heartbeatPendingId) {
+        return;
+      }
+      const id = `h${++this.heartbeatSeq}`;
+      this.heartbeatPendingId = id;
+      this.heartbeatSentAt = now2;
+      try {
+        ws.send(
+          JSON.stringify({
+            id,
+            jsonrpc: "2.0",
+            method: "gateway.ping",
+            params: { last_activity_ms: this.lastActivityAt }
+          })
+        );
+      } catch {
+        this.lifecycle("[lifecycle] websocket heartbeat send failed; forcing reconnect");
+        this.stopHeartbeat();
+        try {
+          ws.close();
+        } catch {
+        }
+      }
+    }, WS_HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimer.unref?.();
+  }
+  stopHeartbeat() {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.heartbeatPendingId = null;
+    this.heartbeatSentAt = 0;
+  }
+  scheduleReconnect() {
+    if (this.disposed || this.reconnectTimer !== null) {
+      return;
+    }
+    const delay = Math.min(RECONNECT_BASE_MS * 2 ** this.reconnectAttempts, RECONNECT_MAX_MS);
+    this.reconnectAttempts += 1;
+    this.lifecycle(`[lifecycle] scheduling gateway reconnect in ${delay}ms (attempt ${this.reconnectAttempts})`);
+    this.publish({ type: "gateway.reconnecting", payload: { attempt: this.reconnectAttempts, delay_ms: delay } });
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.disposed) {
+        return;
+      }
+      this.start();
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
+  clearReconnect() {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectAttempts = 0;
   }
   resetStartupState() {
     this.rejectPending(new Error("gateway restarting"));
@@ -89262,6 +89784,7 @@ var GatewayClient = class extends EventEmitter {
     this.closeSidecarSocket();
     this.lifecycle(`[lifecycle] transport exit code=${code ?? "null"} reason=${reason ?? "none"}`);
     this.rejectPending(new Error(reason || `gateway exited${code === null ? "" : ` (${code})`}`));
+    this.scheduleReconnect();
     if (this.subscribed) {
       this.emit("exit", code);
     } else {
@@ -89310,6 +89833,7 @@ var GatewayClient = class extends EventEmitter {
     this.publish(ev);
   }
   handleWebSocketFrame(raw) {
+    this.lastActivityAt = Date.now();
     const text = asWireText(raw);
     if (!text) {
       return;
@@ -89404,6 +89928,8 @@ var GatewayClient = class extends EventEmitter {
               settled = true;
               resolve3();
             }
+            this.lastActivityAt = Date.now();
+            this.clearReconnect();
             this.connectSidecarMirror();
           },
           { once: true }
@@ -89440,6 +89966,7 @@ var GatewayClient = class extends EventEmitter {
           return;
         }
         this.pushLog(`[lifecycle] websocket close code=${ev.code}`);
+        this.stopHeartbeat();
         this.ws = null;
         this.wsConnectPromise = null;
         this.handleTransportExit(ev.code, `gateway websocket closed${ev.code ? ` (${ev.code})` : ""}`);
@@ -89455,12 +89982,16 @@ var GatewayClient = class extends EventEmitter {
     }
   }
   start() {
+    this.disposed = false;
+    this.clearReconnect();
     const root2 = process.env.HERMES_PYTHON_SRC_ROOT ?? resolve(import.meta.dirname, "../../");
     const attachUrl = resolveGatewayAttachUrl();
     const sidecarUrl = resolveSidecarUrl();
     this.attachUrl = attachUrl;
     this.sidecarUrl = sidecarUrl;
     this.resetStartupState();
+    this.clearReconnect();
+    this.stopHeartbeat();
     if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
       this.lifecycle(`[lifecycle] replacing live gateway child ${describeChild(this.proc)}`);
       this.proc.kill();
@@ -89476,6 +90007,11 @@ var GatewayClient = class extends EventEmitter {
   }
   dispatch(msg) {
     const id = msg.id;
+    if (id && id === this.heartbeatPendingId) {
+      this.heartbeatPendingId = null;
+      this.heartbeatSentAt = 0;
+      return;
+    }
     const p = id ? this.pending.get(id) : void 0;
     if (p) {
       this.settle(p, msg.error ? this.toError(msg.error) : null, msg.result);
@@ -89631,6 +90167,9 @@ var GatewayClient = class extends EventEmitter {
     });
   }
   kill(reason = "requested") {
+    this.disposed = true;
+    this.clearReconnect();
+    this.stopHeartbeat();
     const proc = this.proc;
     const killed = proc?.kill();
     this.lifecycle(
