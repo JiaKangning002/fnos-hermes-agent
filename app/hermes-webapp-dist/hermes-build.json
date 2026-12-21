@@ -1,0 +1,1 @@
+{"schema":1,"product":"webapp","platform":"darwin","arch":"arm64","node":"26.15.1","inputs":{"sourceHash":"c1b5d2c3846cf49277a4f9bc665385167bf9d27b4ec481ecee4fb389db2cc783","prepared":[],"env":[["NODE_ENV","production"]]},"outputHash":"e1ff6bbcde4777281e09027f8dacc5a0622af260af5e20594e96d6ba92e61ba5"}

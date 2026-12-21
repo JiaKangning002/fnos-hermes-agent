@@ -1,0 +1,13 @@
+{
+  "repository": "https://github.com/NousResearch/hermes-agent",
+  "tag": "v1.0.8",
+  "commit": "a6a705983d77be85fa50121eb5f7768f4f6c321d",
+  "release_url": "https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.8",
+  "frontend_build_node": "26.15.1",
+  "frontend_build_pnpm": "12.15.0",
+  "wheel_distribution": "fnOS custom build; upstream does not support ordinary wheel distribution",
+  "bundled_resources": ["locales", "skills", "optional-skills"],
+  "webapp_product": "apps/desktop browser renderer",
+  "webapp_build_command": "node scripts/build/webapp.mjs --source <checkout> --out <app>/hermes-webapp-dist",
+  "fnos_gateway_args": ["gateway", "run", "--listen", "127.0.0.1:<webapp_port>", "--no-supervise"]
+}

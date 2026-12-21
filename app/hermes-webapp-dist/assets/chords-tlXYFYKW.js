@@ -1,0 +1,1 @@
+import{Va as e}from"./storage-DaG_O04D.js";function t(t){return(e()?t.metaKey:t.ctrlKey)&&!t.shiftKey&&t.key.toLowerCase()===`l`}export{t};

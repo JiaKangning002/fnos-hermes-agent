@@ -1071,15 +1071,9 @@
                 <div class="svc-top">
                   <div class="svc-name">
                     <div class="svc-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></div>
-                    Dashboard
+                    Webapp
                   </div>
                   <div style="display:flex;align-items:center;gap:10px">
-                    <!-- 首屏默认禁用，/api/status 返回后按实际状态启用，避免状态未知时误操作 -->
-                    <label class="toggle-switch disabled" id="dashToggle">
-                      <input type="checkbox" id="dashToggleInput" onchange="toggleDashboard()" disabled>
-                      <div class="toggle-track"></div>
-                      <div class="toggle-knob"></div>
-                    </label>
                     <a class="btn btn-dash btn-sm" id="btnDash" href="#" target="_blank" style="padding:3px 8px;font-size:11px;pointer-events:none;opacity:.4" aria-disabled="true">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="width:12px;height:12px"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
                       打开
@@ -1092,6 +1086,7 @@
                   <div class="svc-d-item"><span class="svc-d-label">Port</span><span class="svc-d-val" id="portDb">9119</span></div>
                   <span class="svc-status off" id="dashToggleLabel">未启动</span>
                 </div>
+                <div style="font-size:11px;color:var(--text2);margin-top:8px">随 Gateway 启停，每次打开自动获取登录链接。</div>
               </div>
             </div>
           </div>
@@ -1553,6 +1548,27 @@
     });
   }
 
+  // Mint a fresh official ticket for each new tab; never put Monitor's token in a URL.
+  btnDash.addEventListener('click', function(event){
+    event.preventDefault();
+    if(btnDash.getAttribute('aria-disabled') === 'true') return;
+    var tab = window.open('about:blank', '_blank');
+    if(!tab){
+      alert('请允许弹出新标签页，再打开 Webapp。');
+      return;
+    }
+    tab.opener = null;
+    api('/api/dashboard/login', 'POST').then(function(result){
+      if(!result.url || result.url.indexOf(BASE + '/proxy/dashboard/webapp/launch#ticket=') !== 0){
+        throw new Error('Webapp 登录链接无效。');
+      }
+      tab.location.replace(new URL(result.url, location.origin).href);
+    }).catch(function(error){
+      tab.close();
+      alert(error.message || 'Webapp 登录失败，请重试。');
+    });
+  });
+
   // ─── 诊断模式支持（仅在 monitor.js 加载失败时启用）───────────────────
   // 页面初始化时检测 /api/status 是否返回 error:"monitor not loaded" 或 HTTP 503
   // 若判定为诊断模式，则动态注入诊断导航项并开启相关功能；Monitor 正常工作时一切如常
@@ -1703,14 +1719,15 @@
   function refresh(){
     api('/api/status').then(function(s){
       var gw = s.gateway   && s.gateway.running;
-      var db = s.dashboard && s.dashboard.running;
+      var webapp = s.webapp || s.dashboard;
+      var db = webapp && webapp.running && webapp.healthy;
       var gwPid = s.gateway   && s.gateway.pid   || null;
-      var dbPid = s.dashboard && s.dashboard.pid || null;
+      var dbPid = webapp && webapp.pid || null;
 
       setStatus(gw ? 'ok' : 'off', gw ? '正在运行' : '已停止');
       setSvc(cardGw, pidGw, gw, gwPid);
       setSvc(cardDb, pidDb, db, dbPid);
-      setPorts(s.gateway && s.gateway.port, s.dashboard && s.dashboard.port);
+      setPorts(s.gateway && s.gateway.port, webapp && webapp.port);
 
       var hermesVersionEl = document.getElementById('hermesVersion');
       if(hermesVersionEl) hermesVersionEl.textContent = (s.gateway && s.gateway.version) || '--';
@@ -1728,15 +1745,10 @@
       btnStop.disabled    = (!gw && !db);   // 两者都停止时禁用
       btnRestart.disabled = (!gw && !db);   // 两者都停止时禁用
 
-      // Dashboard 开关 — 独立于 Gateway
-      var toggleInput = document.getElementById('dashToggleInput');
+      // Webapp 与 Gateway 共用进程，入口等 Webapp 就绪后开放。
       var toggleLabel = document.getElementById('dashToggleLabel');
-      var toggleSwitch = document.getElementById('dashToggle');
-      toggleInput.checked = db;
-      toggleLabel.textContent = db ? '运行中' : '未启动';
+      toggleLabel.textContent = db ? '运行中' : (webapp && webapp.running ? '启动中' : '未启动');
       toggleLabel.className = 'svc-status' + (db ? ' on' : ' off');
-      toggleSwitch.classList.remove('disabled');
-      toggleInput.disabled = false;
 
       if(db){
         btnDash.href = BASE + '/proxy/dashboard/';
@@ -1763,11 +1775,8 @@
       btnRestart.disabled = true;
       var gwStatusEl = document.getElementById('gwStatus');
       if(gwStatusEl){ gwStatusEl.textContent = '未启动'; gwStatusEl.className = 'svc-status off'; }
-      document.getElementById('dashToggleInput').checked = false;
       document.getElementById('dashToggleLabel').textContent = '未启动';
       document.getElementById('dashToggleLabel').className = 'svc-status off';
-      document.getElementById('dashToggle').classList.add('disabled');
-      document.getElementById('dashToggleInput').disabled = true;
       hideLoading();
       refreshSysInfoDelayed();
     });
@@ -5319,43 +5328,6 @@
   // 弹窗只通过关闭按钮或操作按钮关闭
 
   // ═══════════════════════════════════════════════
-  // Dashboard 开关
-  // ═══════════════════════════════════════════════
-  window.toggleDashboard = function(){
-    var input = document.getElementById('dashToggleInput');
-    var label = document.getElementById('dashToggleLabel');
-    if(input.checked){
-      label.textContent = '启动中...';
-      label.className = 'svc-status off';
-      api('/api/dashboard/start', 'POST').then(function(){
-        var tries = 0;
-        function check(){
-          tries++;
-          api('/api/status').then(function(s){
-            if((s.dashboard && s.dashboard.running) || tries >= 10) refresh();
-            else setTimeout(check, 1000);
-          }).catch(function(){ refresh(); });
-        }
-        setTimeout(check, 1500);
-      }).catch(function(e){ label.textContent='启动失败'; label.className='svc-status off'; input.checked=false; });
-    } else {
-      label.textContent = '停止中...';
-      label.className = 'svc-status off';
-      api('/api/dashboard/stop', 'POST').then(function(){
-        var tries = 0;
-        function check(){
-          tries++;
-          api('/api/status').then(function(s){
-            if(!(s.dashboard && s.dashboard.running) || tries >= 10) refresh();
-            else setTimeout(check, 1000);
-          }).catch(function(){ refresh(); });
-        }
-        setTimeout(check, 500);
-      }).catch(function(e){ label.textContent='停止失败'; label.className='svc-status off'; input.checked=true; });
-    }
-  };
-
-  // ═══════════════════════════════════════════════
   // Hermes 更新
   // ═══════════════════════════════════════════════
   var updatePollTimer = null;
@@ -6130,7 +6102,6 @@
   window.chatNewSession = chatNewSession;
   window.chatSend = chatSend;
   window.chatStop = chatStop;
-  window.toggleDashboard = window.toggleDashboard;
 })();
 </script>
 </body>

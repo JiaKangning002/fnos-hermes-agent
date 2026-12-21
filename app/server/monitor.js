@@ -12,7 +12,7 @@ import { initChannels, handleGetChannels, handleSaveChannel, handleToggleChannel
 import { toolDisplayName, toolEmoji } from "./tool-names.js";
 import { parseFallback, syncFallbackKeysToHermesEnv } from "./fallback-config.js";
 import { detectApiFormat, probeApiFormat, apiModeForFormat, normalizeApiFormat } from "./api-format.js";
-import { initDashboard, DEFAULT_DASHBOARD_PORT, ALTERNATE_DASHBOARD_PORT, spawnDashboard, handleDashboardStart, handleDashboardStop, checkDashboardHealth, handleDashboardHttp, matchDashboardWsPath, upgradeDashboardWs, handleDashboardWsOpen, handleDashboardWsMessage, handleDashboardWsClose } from "./dashboard.js";
+import { initDashboard, DEFAULT_DASHBOARD_PORT, ALTERNATE_DASHBOARD_PORT, spawnDashboard, handleDashboardStart, handleDashboardStop, handleDashboardLogin, checkDashboardHealth, handleDashboardHttp, matchDashboardWsPath, upgradeDashboardWs, handleDashboardWsOpen, handleDashboardWsMessage, handleDashboardWsClose } from "./dashboard.js";
 import { initPrimaryConfig, resolveRealApiKey, loadProvidersState, writeProvidersState, writeConfigYaml, saveProviderKeysToEnv, syncActiveKeyToHermesEnv, cleanupRemovedProviderKeys, resolveBridgePrimary } from "./primary-config.js";
 import { createBridgeKeeper } from "./bridge-keeper.js";
 import { createUpdateChecker, compareVersions } from "./update-check.js";
@@ -53,6 +53,15 @@ if (ENV_APP_DIR) {
 }
 const DATA_DIR = ENV_DATA_DIR || `${APP_DIR}/data`;
 const VAR_DIR = ENV_VAR_DIR || `${APP_DIR}/var`;
+// Source-only upstream resources are bundled separately for fnOS wheel installs.
+for (const [key, directory] of Object.entries({
+  HERMES_BUNDLED_LOCALES: "locales",
+  HERMES_BUNDLED_SKILLS: "skills",
+  HERMES_OPTIONAL_SKILLS: "optional-skills",
+})) {
+  const resourcePath = `${APP_DIR}/hermes-resources/${directory}`;
+  if (!process.env[key] && existsSync(resourcePath)) process.env[key] = resourcePath;
+}
 const LOG_FILE       = `${VAR_DIR}/monitor.log`; // Monitor 自身日志（原 hermes.log，更名以便理解）
 const PID_GATEWAY    = `${VAR_DIR}/gateway.pid`;
 const PID_DASHBOARD  = `${VAR_DIR}/dashboard.pid`;
@@ -167,9 +176,223 @@ const TMP_DIR       = `${WORKSPACE_DIR}/tmp`;
 const UPLOAD_DIR    = `${WORKSPACE_DIR}/uploads`;
 const UPLOAD_IMG_DIR = `${WORKSPACE_DIR}/images`;
 const UPLOAD_FILE_DIR = `${WORKSPACE_DIR}/files`;
+const UPLOAD_VOICE_DIR = `${WORKSPACE_DIR}/voice`;
 const GATEWAY_API   = `http://localhost:${GATEWAY_PORT}/v1`;
 // 向上游发请求时统一使用的浏览器风格 UA，避免 Cloudflare 类网关因缺少 User-Agent 掐断连接
 const UPSTREAM_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const VOICE_AUDIO_MAX_SIZE = 25 * 1024 * 1024;
+const VOICE_WS_PROTOCOL = "hermes.voice.duplex.v1";
+const VOICE_OPUS_CLOCK_RATE = 48000;
+const VOICE_PIPELINE = `${APP_DIR}/server/voice-pipeline.py`;
+
+function normalizeVoiceText(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+function normalizeVoiceEventType(value) {
+  return normalizeVoiceText(value || "voice.message").toLowerCase().replace(/[\s_]+/g, ".");
+}
+
+function makeVoiceRequestId(data) {
+  return normalizeVoiceText(data?.request_id || data?.id) || `voice_${Date.now()}_${randomBytes(4).toString("hex")}`;
+}
+
+function normalizeVoiceAudioParams(data = {}, fallback = {}) {
+  const params = data.audio_params || data.audio || {};
+  const format = normalizeVoiceText(params.format || data.format || fallback.format || "opus").toLowerCase();
+  const frameDuration = Number(params.frame_duration || params.frame_ms || data.frame_duration || data.frame_ms || fallback.frame_duration || fallback.frame_ms || 20);
+  return {
+    transport: normalizeVoiceText(data.transport || fallback.transport || "websocket").toLowerCase(),
+    format,
+    codec: normalizeVoiceText(params.codec || data.codec || fallback.codec || format || "opus").toLowerCase(),
+    sample_rate: Number(params.sample_rate || data.sample_rate || fallback.sample_rate || VOICE_OPUS_CLOCK_RATE),
+    channels: Number(params.channels || data.channels || fallback.channels || 1),
+    frame_duration: Number.isFinite(frameDuration) && frameDuration > 0 ? frameDuration : 20,
+  };
+}
+
+const OGG_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let r = i << 24;
+    for (let j = 0; j < 8; j++) r = (r & 0x80000000) ? ((r << 1) ^ 0x04c11db7) : (r << 1);
+    table[i] = r >>> 0;
+  }
+  return table;
+})();
+
+function oggCrc(buf) {
+  let crc = 0;
+  for (const byte of buf) crc = ((crc << 8) ^ OGG_CRC_TABLE[((crc >>> 24) & 0xff) ^ byte]) >>> 0;
+  return crc >>> 0;
+}
+
+function buildOggPage(packet, { headerType = 0, granule = 0, serial, sequence }) {
+  const segments = [];
+  let remaining = packet.length;
+  while (remaining >= 255) {
+    segments.push(255);
+    remaining -= 255;
+  }
+  segments.push(remaining);
+  if (segments.length > 255) throw new Error("Opus packet too large for one Ogg page");
+
+  const header = Buffer.alloc(27 + segments.length);
+  header.write("OggS", 0, "ascii");
+  header[4] = 0;
+  header[5] = headerType;
+  header.writeBigUInt64LE(BigInt(Math.max(0, Math.floor(granule))), 6);
+  header.writeUInt32LE(serial >>> 0, 14);
+  header.writeUInt32LE(sequence >>> 0, 18);
+  header.writeUInt32LE(0, 22);
+  header[26] = segments.length;
+  Buffer.from(segments).copy(header, 27);
+
+  const page = Buffer.concat([header, packet]);
+  page.writeUInt32LE(oggCrc(page), 22);
+  return page;
+}
+
+function buildOpusHead(channels, sampleRate) {
+  const head = Buffer.alloc(19);
+  head.write("OpusHead", 0, "ascii");
+  head[8] = 1;
+  head[9] = Math.max(1, Math.min(2, Number(channels) || 1));
+  head.writeUInt16LE(312, 10);
+  head.writeUInt32LE(Number(sampleRate) || VOICE_OPUS_CLOCK_RATE, 12);
+  head.writeInt16LE(0, 16);
+  head[18] = 0;
+  return head;
+}
+
+function buildOpusTags() {
+  const vendor = Buffer.from("Hermes Agent Voice WS", "utf8");
+  const tags = Buffer.alloc(8 + 4 + vendor.length + 4);
+  tags.write("OpusTags", 0, "ascii");
+  tags.writeUInt32LE(vendor.length, 8);
+  vendor.copy(tags, 12);
+  tags.writeUInt32LE(0, 12 + vendor.length);
+  return tags;
+}
+
+function opusPacketsToOgg(packets, meta) {
+  if (!packets.length) throw new Error("No Opus packets received");
+  const serial = randomBytes(4).readUInt32LE(0);
+  let sequence = 0;
+  let granule = 0;
+  const frameSamples = Math.round(VOICE_OPUS_CLOCK_RATE * (Number(meta.frame_duration) || 20) / 1000);
+  const pages = [
+    buildOggPage(buildOpusHead(meta.channels, meta.sample_rate), { headerType: 0x02, granule: 0, serial, sequence: sequence++ }),
+    buildOggPage(buildOpusTags(), { headerType: 0x00, granule: 0, serial, sequence: sequence++ }),
+  ];
+  packets.forEach((packet, index) => {
+    granule += frameSamples;
+    pages.push(buildOggPage(packet, {
+      headerType: index === packets.length - 1 ? 0x04 : 0x00,
+      granule,
+      serial,
+      sequence: sequence++,
+    }));
+  });
+  return Buffer.concat(pages);
+}
+
+function oggOpusPacketsFromFile(path) {
+  const buf = readFileSync(path);
+  const packets = [];
+  let offset = 0;
+  let pending = [];
+  while (offset + 27 <= buf.length) {
+    if (buf.subarray(offset, offset + 4).toString("ascii") !== "OggS") break;
+    const segmentCount = buf[offset + 26];
+    const segmentTableStart = offset + 27;
+    const bodyStart = segmentTableStart + segmentCount;
+    if (bodyStart > buf.length) break;
+    let bodySize = 0;
+    for (let i = 0; i < segmentCount; i++) bodySize += buf[segmentTableStart + i];
+    const bodyEnd = bodyStart + bodySize;
+    if (bodyEnd > buf.length) break;
+    let packetOffset = bodyStart;
+    for (let i = 0; i < segmentCount; i++) {
+      const segLen = buf[segmentTableStart + i];
+      pending.push(buf.subarray(packetOffset, packetOffset + segLen));
+      packetOffset += segLen;
+      if (segLen < 255) {
+        const packet = Buffer.concat(pending);
+        pending = [];
+        if (!packet.subarray(0, 8).equals(Buffer.from("OpusHead")) &&
+            !packet.subarray(0, 8).equals(Buffer.from("OpusTags"))) {
+          packets.push(packet);
+        }
+      }
+    }
+    offset = bodyEnd;
+  }
+  return packets;
+}
+
+function runVoicePipeline(action, payload, { signal, timeoutMs = 180000 } = {}) {
+  return new Promise((resolve) => {
+    const python = existsSync(`${VENV_BIN}/python3`) ? `${VENV_BIN}/python3`
+      : (existsSync(`${VENV_BIN}/python`) ? `${VENV_BIN}/python` : "python3");
+    if (!existsSync(VOICE_PIPELINE)) {
+      resolve({ success: false, error: `voice pipeline script not found: ${VOICE_PIPELINE}` });
+      return;
+    }
+    const proc = spawnAsync(python, [VOICE_PIPELINE, action], {
+      env: {
+        ...process.env,
+        HOME: DATA_DIR,
+        HERMES_HOME: DATA_DIR,
+        PATH: resolvedNodeDir ? `${resolvedNodeDir}:${VENV_BIN}:/usr/local/bin:/usr/bin:/bin` : `${VENV_BIN}:/usr/local/bin:/usr/bin:/bin`,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGTERM"); } catch {}
+      finish({ success: false, error: "voice pipeline timeout" });
+    }, timeoutMs);
+    if (signal) {
+      if (signal.aborted) {
+        try { proc.kill("SIGTERM"); } catch {}
+      } else {
+        signal.addEventListener("abort", () => { try { proc.kill("SIGTERM"); } catch {} }, { once: true });
+      }
+    }
+    proc.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
+    proc.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+    proc.on("error", (err) => finish({ success: false, error: err.message || String(err) }));
+    proc.on("close", (code) => {
+      if (settled) return;
+      try {
+        const data = JSON.parse(stdout || "{}");
+        if (code !== 0 && data.success !== true) {
+          finish({ ...data, success: false, error: data.error || stderr || `voice pipeline exited ${code}` });
+        } else {
+          finish(data);
+        }
+      } catch {
+        finish({ success: false, error: stderr || stdout || `voice pipeline exited ${code}` });
+      }
+    });
+    try {
+      proc.stdin.write(JSON.stringify(payload || {}));
+      proc.stdin.end();
+    } catch (e) {
+      try { proc.kill("SIGTERM"); } catch {}
+      finish({ success: false, error: e?.message || String(e) });
+    }
+  });
+}
 
 // ─── Dashboard 模块接入：注入解析后的端口/路径与共用基础设施 ─────────────
 // log/readPid/stopPid/spawnHermes/restartGateway
@@ -178,7 +401,8 @@ initDashboard({
   port: DASHBOARD_PORT,
   gatewayPort: GATEWAY_PORT,
   basePath: BASE_PATH,
-  pidFile: PID_DASHBOARD,
+  pidFile: PID_GATEWAY,
+  dataDir: DATA_DIR,
   log,
   readPid,
   stopPid,
@@ -480,6 +704,7 @@ function initChatData() {
   mkdirSync(TMP_DIR, { recursive: true });
   mkdirSync(UPLOAD_IMG_DIR, { recursive: true });
   mkdirSync(UPLOAD_FILE_DIR, { recursive: true });
+  mkdirSync(UPLOAD_VOICE_DIR, { recursive: true });
   mkdirSync(WORKSPACE_DIR, { recursive: true });
   let needsReset = !existsSync(CONFIG_FILE);
   if (!needsReset) {
@@ -622,6 +847,17 @@ function getSession(id) {
 function saveSession(s) {
   s.updated_at = Date.now();
   writeJSON(sessionFile(s.id), s);
+}
+function createSession(title = "New Chat") {
+  const s = {
+    id: crypto.randomUUID(),
+    title,
+    messages: [],
+    created_at: Date.now(),
+    updated_at: Date.now(),
+  };
+  saveSession(s);
+  return s;
 }
 function deleteSession(id) {
   const f = sessionFile(id);
@@ -1558,6 +1794,450 @@ function createChatStream(sessionId, message, reqSignal) {
   });
 }
 
+async function collectChatStream(sessionId, message, reqSignal) {
+  const session = getSession(sessionId);
+  if (!session) return { reply: "", error: "session not found", tool_events: [] };
+
+  const stopCtrl = new AbortController();
+  const signal = reqSignal ? combineSignals([stopCtrl.signal, reqSignal]) : stopCtrl.signal;
+  const prevCtrl = activeChatStreams.get(sessionId);
+  if (prevCtrl && prevCtrl !== stopCtrl) { try { prevCtrl.abort(); } catch {} }
+  activeChatStreams.set(sessionId, stopCtrl);
+
+  let liveRunId = null;
+  const toolEvents = [];
+  try {
+    liveRunId = liveRunStart(sessionId, message);
+    const lastMsg = session.messages[session.messages.length - 1];
+    const isSameUserMsg = lastMsg && lastMsg.role === "user" && JSON.stringify(lastMsg.content) === JSON.stringify(message);
+    if (!isSameUserMsg) {
+      session.messages.push({ role: "user", content: message, ts: Date.now() });
+      saveSession(session);
+    }
+
+    const MAX_HISTORY = 50;
+    const rawHistory = session.messages.slice(-MAX_HISTORY).map(m => ({ role: m.role, content: m.content }));
+    const history = [{ role: "system", content: UI_CAPABILITIES_PROMPT }, ...rawHistory];
+    const cfg = getChatConfig();
+    const primary = cfg.providers.find(p => p.name === cfg.active_provider) || cfg.providers[0];
+    const allProviders = [primary];
+    if (cfg.fallback_providers && cfg.fallback_providers.length > 0) {
+      for (const fbName of cfg.fallback_providers) {
+        const fb = cfg.providers.find(p => p.name === fbName);
+        if (fb && fb.name !== primary.name) allProviders.push(fb);
+      }
+    }
+
+    let reply = "";
+    let hadToolCalls = false;
+    let bridgeHandled = false;
+    let bridgeAborted = false;
+    let requestError = null;
+
+    if (await bridgeAvailable()) {
+      try {
+        const r = await runBridgeChat({
+          sessionId,
+          message,
+          history: rawHistory.slice(0, -1),
+          instructions: UI_CAPABILITIES_PROMPT,
+          signal,
+          onDelta: (delta) => { reply += delta; liveRunDelta(sessionId, liveRunId, delta); },
+          onTool: (toolEvent) => { hadToolCalls = true; toolEvents.push(toolEvent); liveRunTool(sessionId, liveRunId, toolEvent); },
+        });
+        reply = r.fullReply || reply;
+        hadToolCalls = hadToolCalls || r.hadToolCalls;
+        bridgeAborted = !!r.aborted;
+        bridgeHandled = true;
+      } catch (e) {
+        if (e && e.bridgeEmitted) {
+          requestError = e.message || String(e);
+          bridgeHandled = true;
+        } else {
+          log(`Voice WS Agent Bridge 对话失败，降级到 HTTP SSE: ${(e && e.message) || e}`);
+        }
+      }
+    }
+
+    for (let i = 0; !bridgeHandled && i < allProviders.length; i++) {
+      const provider = allProviders[i];
+      try {
+        hadToolCalls = false;
+        const timeoutController = new AbortController();
+        let timeoutTimer = setTimeout(() => timeoutController.abort(), PROVIDER_TIMEOUT_MS);
+        const resetIdleTimeout = () => { clearTimeout(timeoutTimer); timeoutTimer = setTimeout(() => timeoutController.abort(), PROVIDER_TIMEOUT_MS); };
+        const upstream = await chatRequest(provider, message, history, combineSignals([timeoutController.signal, signal]));
+        resetIdleTimeout();
+        const localParser = createSSEParser(
+          (delta) => { reply += delta; liveRunDelta(sessionId, liveRunId, delta); },
+          () => {},
+          (err) => { requestError = err; },
+          (toolEvent) => { hadToolCalls = true; toolEvents.push(toolEvent); liveRunTool(sessionId, liveRunId, toolEvent); },
+        );
+        const reader = upstream.body.getReader();
+        const localDecoder = new TextDecoder();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            resetIdleTimeout();
+            localParser.feed(localDecoder.decode(value, { stream: true }));
+          }
+        } finally {
+          clearTimeout(timeoutTimer);
+          localParser.flush();
+          reader.releaseLock();
+        }
+        if (!requestError) requestError = null;
+        break;
+      } catch (e) {
+        requestError = e.message || String(e);
+        log(`Voice WS provider "${provider.name}" failed: ${requestError}`);
+      }
+    }
+
+    if (requestError !== null) {
+      liveRunEnd(sessionId, liveRunId, "error");
+      return { reply, error: requestError, tool_events: toolEvents };
+    }
+
+    const assistantContent = reply || (hadToolCalls ? "（已执行工具，未生成文字回复）" : (bridgeHandled ? "（已执行完成，未生成文字回复）" : "（Gateway 连接失败）"));
+    session.messages.push({ role: "assistant", content: assistantContent, ts: Date.now() });
+    saveSession(session);
+    if (!bridgeAborted && session.title === "New Chat" && session.messages.length >= 2) {
+      autoTitle(message, primary).then(title => {
+        const s2 = getSession(sessionId);
+        if (s2 && s2.title === "New Chat") { s2.title = title; saveSession(s2); }
+      }).catch(() => {});
+    }
+    liveRunEnd(sessionId, liveRunId, bridgeAborted ? "interrupted" : "complete");
+    return { reply: assistantContent, error: null, tool_events: toolEvents };
+  } catch (e) {
+    if (liveRunId) liveRunEnd(sessionId, liveRunId, "error");
+    return { reply: "", error: e?.message || String(e), tool_events: toolEvents };
+  } finally {
+    if (activeChatStreams.get(sessionId) === stopCtrl) activeChatStreams.delete(sessionId);
+  }
+}
+
+function sendVoiceWs(ws, payload) {
+  try { ws.send(JSON.stringify(payload)); } catch {}
+}
+
+function voiceWsCapabilities(sessionId) {
+  return {
+    type: "voice.ready",
+    protocol: VOICE_WS_PROTOCOL,
+    session_id: sessionId || null,
+    input: {
+      binary: true,
+      frame: "one WebSocket binary frame = one Opus packet",
+      formats: ["opus"],
+      max_bytes: VOICE_AUDIO_MAX_SIZE,
+      mode: "hello + listen start + binary Opus packets + listen stop",
+    },
+    output: {
+      binary: true,
+      frame: "one WebSocket binary frame = one Opus packet",
+      codec: "opus",
+      events: ["asr.started", "asr.final", "llm.started", "llm.completed", "tts.started", "tts.audio", "tts.completed"],
+    },
+    controls: ["hello", "listen.start", "listen.stop", "abort", "ping"],
+  };
+}
+
+function sendVoiceAudioFile(ws, requestId, path, meta = {}) {
+  const packets = oggOpusPacketsFromFile(path);
+  if (!packets.length) {
+    sendVoiceWs(ws, {
+      type: "tts.error",
+      request_id: requestId,
+      code: "tts_packetize_failed",
+      error: "TTS audio could not be split into Opus packets",
+    });
+    return;
+  }
+  sendVoiceWs(ws, {
+    type: "tts.audio",
+    request_id: requestId,
+    format: "opus",
+    packet_count: packets.length,
+    frame: "one WebSocket binary frame = one Opus packet",
+    sample_rate: VOICE_OPUS_CLOCK_RATE,
+    channels: meta.channels || 1,
+  });
+  for (const packet of packets) {
+    try { ws.send(packet); } catch { break; }
+  }
+  sendVoiceWs(ws, { type: "tts.audio.end", request_id: requestId, packet_count: packets.length });
+}
+
+async function synthesizeVoiceWsReply(ws, requestId, reply, ctrl) {
+  if (!reply || ctrl.signal.aborted) return null;
+  const outPath = `${UPLOAD_VOICE_DIR}/${Date.now()}_${randomBytes(6).toString("hex")}_reply.ogg`;
+  sendVoiceWs(ws, { type: "tts.started", request_id: requestId, format: { codec: "opus", container: "ogg", mime_type: "audio/ogg" } });
+  const tts = await runVoicePipeline("tts", { text: reply, output_path: outPath }, { signal: ctrl.signal, timeoutMs: 180000 });
+  if (!tts.success) {
+    sendVoiceWs(ws, {
+      type: ctrl.signal.aborted || tts.aborted ? "tts.stopped" : "tts.error",
+      code: ctrl.signal.aborted || tts.aborted ? "aborted" : "tts_failed",
+      request_id: requestId,
+      error: ctrl.signal.aborted || tts.aborted ? null : (tts.error || "TTS failed"),
+    });
+    return tts;
+  }
+  const container = normalizeVoiceText(tts.container).toLowerCase();
+  const filePath = tts.file_path || outPath;
+  if (container !== "ogg") {
+    sendVoiceWs(ws, {
+      type: "tts.error",
+      request_id: requestId,
+      code: "tts_not_opus",
+      error: `TTS produced ${container || "unknown"} audio instead of Ogg/Opus; install ffmpeg or configure an Opus-capable TTS provider.`,
+      file_path: filePath,
+    });
+    return tts;
+  }
+  sendVoiceAudioFile(ws, requestId, filePath, tts);
+  sendVoiceWs(ws, {
+    type: "tts.completed",
+    request_id: requestId,
+    format: "opus",
+    codec: "opus",
+    packet_transport: "websocket-binary",
+    source_container: "ogg",
+    provider: tts.provider || null,
+  });
+  return tts;
+}
+
+async function runVoiceWsTextTurn(ws, { requestId, transcript, sessionId }) {
+  const requestedSessionId = normalizeVoiceText(sessionId) || ws.data.sessionId;
+  const session = requestedSessionId ? getSession(requestedSessionId) : createSession("Voice Chat");
+  if (!session) {
+    sendVoiceWs(ws, { type: "error", code: "session_not_found", request_id: requestId, error: "session not found" });
+    return;
+  }
+  ws.data.sessionId = session.id;
+
+  const ctrl = new AbortController();
+  ws.data.currentAbort = ctrl;
+  sendVoiceWs(ws, { type: "llm.started", request_id: requestId, session_id: session.id, transcript });
+
+  try {
+    const result = await collectChatStream(session.id, transcript, ctrl.signal);
+    sendVoiceWs(ws, {
+      type: "llm.completed",
+      request_id: requestId,
+      ok: !result.error,
+      session_id: session.id,
+      transcript,
+      reply: result.reply,
+      error: result.error || null,
+      tool_events: result.tool_events,
+    });
+    if (!result.error && result.reply) {
+      await synthesizeVoiceWsReply(ws, requestId, result.reply, ctrl);
+    }
+    sendVoiceWs(ws, {
+      type: "message.completed",
+      request_id: requestId,
+      ok: !result.error,
+      session_id: session.id,
+      transcript,
+      reply: result.reply,
+      error: result.error || null,
+      tool_events: result.tool_events,
+    });
+  } catch (e) {
+    const aborted = ctrl.signal.aborted;
+    sendVoiceWs(ws, {
+      type: aborted ? "message.stopped" : "error",
+      code: aborted ? "aborted" : "internal_error",
+      request_id: requestId,
+      session_id: session.id,
+      error: aborted ? null : (e?.message || String(e)),
+    });
+  } finally {
+    if (ws.data.currentAbort === ctrl) ws.data.currentAbort = null;
+  }
+}
+
+function startVoiceListen(ws, data) {
+  const requestId = makeVoiceRequestId(data);
+  if (ws.data.currentAbort) {
+    try { ws.data.currentAbort.abort(); } catch {}
+  }
+  const audioParams = normalizeVoiceAudioParams(data, ws.data.hello?.audio_params || ws.data.hello?.audio || {});
+  ws.data.audio = {
+    requestId,
+    chunks: [],
+    size: 0,
+    startedAt: Date.now(),
+    meta: audioParams,
+  };
+  sendVoiceWs(ws, { type: "listen.started", request_id: requestId, audio: ws.data.audio.meta });
+}
+
+function appendVoiceAudioChunk(ws, msg) {
+  const state = ws.data.audio;
+  if (!state) {
+    sendVoiceWs(ws, { type: "error", code: "not_listening", error: "send listen.start before binary audio frames" });
+    return;
+  }
+  const buf = Buffer.isBuffer(msg) ? msg : Buffer.from(msg);
+  state.size += buf.length;
+  if (state.size > VOICE_AUDIO_MAX_SIZE) {
+    ws.data.audio = null;
+    sendVoiceWs(ws, { type: "error", code: "audio_too_large", request_id: state.requestId, error: "Audio stream too large (max 25 MB)" });
+    return;
+  }
+  state.chunks.push(buf);
+}
+
+async function finishVoiceListen(ws, data) {
+  const state = ws.data.audio;
+  const requestId = makeVoiceRequestId(data);
+  if (!state) {
+    sendVoiceWs(ws, { type: "error", code: "not_listening", request_id: requestId, error: "no active listen session" });
+    return;
+  }
+  ws.data.audio = null;
+  const turnRequestId = state.requestId || requestId;
+  if (!state.chunks.length) {
+    sendVoiceWs(ws, { type: "error", code: "empty_audio", request_id: turnRequestId, error: "no audio frames received" });
+    return;
+  }
+  if (normalizeVoiceText(state.meta?.format).toLowerCase() !== "opus") {
+    sendVoiceWs(ws, {
+      type: "error",
+      code: "unsupported_audio_format",
+      request_id: turnRequestId,
+      error: "Send binary Opus packets with audio_params.format=opus.",
+      audio: state.meta,
+    });
+    return;
+  }
+
+  const rawSize = state.size;
+  const meta = { ...state.meta, detected_container: "opus-packets", packet_count: state.chunks.length };
+  let audioBuf;
+  try {
+    audioBuf = opusPacketsToOgg(state.chunks, meta);
+  } catch (e) {
+    sendVoiceWs(ws, { type: "error", code: "opus_packetize_failed", request_id: turnRequestId, error: e?.message || String(e) });
+    return;
+  }
+  const audioPath = `${UPLOAD_VOICE_DIR}/${Date.now()}_${randomBytes(6).toString("hex")}_listen.ogg`;
+  writeFileSync(audioPath, audioBuf);
+
+  const ctrl = new AbortController();
+  ws.data.currentAbort = ctrl;
+  sendVoiceWs(ws, { type: "asr.started", request_id: turnRequestId, audio: { ...meta, size: rawSize, path: audioPath } });
+  try {
+    const asr = await runVoicePipeline("asr", { path: audioPath }, { signal: ctrl.signal, timeoutMs: 180000 });
+    if (!asr.success) {
+      sendVoiceWs(ws, {
+        type: ctrl.signal.aborted || asr.aborted ? "message.stopped" : "asr.error",
+        code: ctrl.signal.aborted || asr.aborted ? "aborted" : "asr_failed",
+        request_id: turnRequestId,
+        error: ctrl.signal.aborted || asr.aborted ? null : (asr.error || "ASR failed"),
+      });
+      return;
+    }
+    const transcript = normalizeVoiceText(asr.transcript);
+    sendVoiceWs(ws, {
+      type: "asr.final",
+      request_id: turnRequestId,
+      transcript,
+      no_speech: !!asr.no_speech,
+      filtered: !!asr.filtered,
+      provider: asr.provider || null,
+    });
+    if (!transcript) {
+      sendVoiceWs(ws, { type: "message.completed", request_id: turnRequestId, ok: true, transcript: "", reply: "", no_speech: true });
+      return;
+    }
+    await runVoiceWsTextTurn(ws, { requestId: turnRequestId, transcript, sessionId: data.session_id });
+  } finally {
+    if (ws.data.currentAbort === ctrl) ws.data.currentAbort = null;
+  }
+}
+
+async function runVoiceWsMessage(ws, data) {
+  const requestId = makeVoiceRequestId(data);
+  const msgType = normalizeVoiceEventType(data.type || "voice.message");
+
+  if (msgType === "ping") {
+    sendVoiceWs(ws, { type: "pong", request_id: requestId, ts: Date.now() });
+    return;
+  }
+  if (msgType === "hello") {
+    ws.data.hello = data;
+    if (data.session_id) ws.data.sessionId = normalizeVoiceText(data.session_id);
+    sendVoiceWs(ws, {
+      ...voiceWsCapabilities(ws.data.sessionId),
+      type: "hello",
+      request_id: requestId,
+      audio_params: normalizeVoiceAudioParams(data),
+    });
+    return;
+  }
+  if (msgType === "listen.start") {
+    startVoiceListen(ws, data);
+    return;
+  }
+  if (msgType === "listen.end" || msgType === "listen.stop") {
+    await finishVoiceListen(ws, data);
+    return;
+  }
+  if (msgType === "abort" || msgType === "stop") {
+    if (ws.data.currentAbort) {
+      try { ws.data.currentAbort.abort(); } catch {}
+    }
+    ws.data.audio = null;
+    sendVoiceWs(ws, { type: "message.stopped", request_id: requestId });
+    return;
+  }
+
+  const transcript = normalizeVoiceText(data.transcript ?? data.text ?? data.message);
+  if (!transcript) {
+    sendVoiceWs(ws, {
+      type: "error",
+      code: "invalid_message",
+      request_id: requestId,
+      error: "send hello + listen.start + binary Opus packets + listen.stop, or send transcript/text/message",
+    });
+    return;
+  }
+  sendVoiceWs(ws, { type: "asr.final", request_id: requestId, transcript, source: "client_text" });
+  await runVoiceWsTextTurn(ws, { requestId, transcript, sessionId: data.session_id });
+}
+
+function handleVoiceWsMessage(ws, msg) {
+  if (typeof msg !== "string") {
+    appendVoiceAudioChunk(ws, msg);
+    return;
+  }
+  let data;
+  try {
+    data = JSON.parse(msg);
+  } catch {
+    sendVoiceWs(ws, { type: "error", code: "invalid_json", error: "message must be JSON" });
+    return;
+  }
+  const msgType = normalizeVoiceEventType(data.type || "voice.message");
+  if (msgType === "ping" || msgType === "hello" || msgType === "abort" || msgType === "stop" || msgType === "listen.start") {
+    runVoiceWsMessage(ws, data).catch((e) => {
+      sendVoiceWs(ws, { type: "error", code: "internal_error", error: e?.message || String(e) });
+    });
+    return;
+  }
+  ws.data.queue = (ws.data.queue || Promise.resolve())
+    .then(() => runVoiceWsMessage(ws, data))
+    .catch((e) => sendVoiceWs(ws, { type: "error", code: "internal_error", error: e?.message || String(e) }));
+}
+
 // ─── WebSocket 聊天流式传输 ─────────────────────────────────────────────────
 // 前端流程：POST /api/chat/ws-send 入队消息 → 建 ws://.../api/chat/ws 连接取流
 const wsClients = new Map(); // session_id → ws
@@ -1744,6 +2424,11 @@ async function runChatWS(ws, sessionId, message) {
 
 const wsHandler = {
   open(ws) {
+    // 外部语音设备 WS
+    if (ws.data.type === "voice-socket") {
+      sendVoiceWs(ws, { type: "voice.ready", session_id: ws.data.sessionId || null });
+      return;
+    }
     // Dashboard WS 反代
     if (ws.data.type === "dashboard-proxy") {
       handleDashboardWsOpen(ws);
@@ -1759,6 +2444,10 @@ const wsHandler = {
     });
   },
   message(ws, msg) {
+    if (ws.data.type === "voice-socket") {
+      handleVoiceWsMessage(ws, msg);
+      return;
+    }
     // Dashboard WS 反代：客户端 → 上游
     if (ws.data.type === "dashboard-proxy") {
       handleDashboardWsMessage(ws, msg);
@@ -1771,6 +2460,13 @@ const wsHandler = {
     } catch {}
   },
   close(ws) {
+    if (ws.data.type === "voice-socket") {
+      if (ws.data.currentAbort) {
+        try { ws.data.currentAbort.abort(); } catch {}
+      }
+      ws.data.audio = null;
+      return;
+    }
     if (ws.data.type === "dashboard-proxy") {
       handleDashboardWsClose(ws);
       return;
@@ -2000,20 +2696,19 @@ function spawnHermes(name, pidPath, args) {
     REQUEST_TIMEOUT:    "600",
   };
 
-  if (name === "dashboard") {
-    // 预构建前端随包分发（app/hermes-web-dist），显式指定 HERMES_WEB_DIST 后
-    // dashboard 跳过运行时 npm 构建直接 serve 静态产物（上游 main.py/web_server.py
-    // 均原生支持该变量）。优先级：hermes-repo 现场构建产物（版本严格匹配）→
-    // 随包兜底产物（更新流程 npm 构建失败时仍可出页面，不再白屏 404）。
-    const repoDist = `${DATA_DIR}/hermes-repo/hermes_cli/web_dist`;
-    const pkgDist  = `${__dirname}/../hermes-web-dist`;
+  if (name === "gateway") {
+    // --listen mounts the official Webapp for this run without changing config.yaml.
+    // --no-supervise keeps process ownership in fnOS.
+    args = ["gateway", "run", "--listen", `127.0.0.1:${DASHBOARD_PORT}`, "--no-supervise"];
+    const repoDist = `${DATA_DIR}/hermes-repo/apps/desktop/dist-webapp`;
+    const pkgDist  = `${APP_DIR}/hermes-webapp-dist`;
     const distDir = existsSync(`${repoDist}/index.html`) ? repoDist
                   : existsSync(`${pkgDist}/index.html`)  ? pkgDist : null;
     if (distDir) {
-      env.HERMES_WEB_DIST = distDir;
-      log(`dashboard HERMES_WEB_DIST=${distDir}`);
+      env.HERMES_WEBAPP_DIST = distDir;
+      log(`Webapp HERMES_WEBAPP_DIST=${distDir}`);
     } else {
-      log(`dashboard 未找到可用 web dist（repo 与随包均缺失），将依赖上游运行时构建`);
+      return { ok: false, error: "Webapp 资源缺失，请重新安装应用。" };
     }
   }
 
@@ -2030,7 +2725,7 @@ function spawnHermes(name, pidPath, args) {
   spawnTimes.set(pidPath, Date.now());
   log(`${name} 已启动 pid=${p.pid}`);
 
-  const cmdPattern = name === "gateway" ? "hermes gateway run" : "hermes dashboard";
+  const cmdPattern = "hermes gateway run";
   setTimeout(() => {
     if (pidAlive(p.pid)) return;
     const real = findPidByCmd(cmdPattern);
@@ -2119,17 +2814,19 @@ function resetGatewayCrashLoop() {
   gatewayCrashCount = 0;
   gatewayCrashLoop  = false;
 }
+
+function webappBuildCommand(repoDir, registry) {
+  // Upstream's lockfile and preinstall require pnpm 12 and Node.js 26+.
+  return `cd "${repoDir}" && node -e 'if(Number(process.versions.node.split(".")[0])<26){console.error("Webapp 源码构建需要 Node.js 26+，可安装新版 FPK 使用预构建资源");process.exit(1)}' && npm exec --yes --registry ${registry} --package=pnpm@12.15.0 -- pnpm install --frozen-lockfile --filter hermes... --ignore-scripts --registry ${registry} && node scripts/build/webapp.mjs --source "${repoDir}" --out "${repoDir}/apps/desktop/dist-webapp"`;
+}
+
 async function getStatus() {
-  let [gp, dp] = [readPid(PID_GATEWAY), readPid(PID_DASHBOARD)];
+  let gp = readPid(PID_GATEWAY);
 
   // 验证 PID 文件中的进程是否还活着（Dashboard 内部重启时 PID 文件可能残留旧值）
   if (gp && !pidAlive(gp)) {
     try { unlinkSync(PID_GATEWAY); } catch {}
     gp = null;
-  }
-  if (dp && !pidAlive(dp)) {
-    try { unlinkSync(PID_DASHBOARD); } catch {}
-    dp = null;
   }
 
   // 先检测端口是否在监听（Dashboard 内部重启时 gateway 可能在 Dashboard 进程里，PID 文件不更新）
@@ -2148,14 +2845,7 @@ async function getStatus() {
       log(`Gateway 运行中（端口 ${GATEWAY_PORT} 在监听，可能在 Dashboard 进程内）`);
     }
   }
-  if (!dp) {
-    const foundDb = findPidByCmd("hermes dashboard");
-    if (foundDb) {
-      writeFileSync(PID_DASHBOARD, String(foundDb), "utf8");
-      log(`Dashboard 运行中 pid=${foundDb}`);
-      dp = foundDb;
-    }
-  }
+  const dp = gp;
   // Gateway 在运行：PID 文件存在 或 端口在监听
   const gwRunning = !!gp || gwPortAlive;
   const dbRunning = !!dp;
@@ -2185,10 +2875,10 @@ async function getStatus() {
   if (gwRunning && prevState.gwHealth && !gwHealthy) log("Gateway port unresponsive (pid=" + gp + ")");
   if (gwRunning && !prevState.gwHealth && gwHealthy) log("Gateway is healthy (pid=" + gp + ")");
 
-  if (prevState.dbRun && !dbRunning) log("Dashboard stopped (pid gone)");
-  if (!prevState.dbRun && dbRunning) log("Dashboard started (pid=" + dp + ")");
-  if (dbRunning && prevState.dbHealth && !dbHealthy) log("Dashboard port unresponsive (pid=" + dp + ")");
-  if (dbRunning && !prevState.dbHealth && dbHealthy) log("Dashboard is healthy (pid=" + dp + ")");
+  if (prevState.dbRun && !dbRunning) log("Webapp stopped (Gateway pid gone)");
+  if (!prevState.dbRun && dbRunning) log("Webapp starting (Gateway pid=" + dp + ")");
+  if (dbRunning && prevState.dbHealth && !dbHealthy) log("Webapp port unresponsive (pid=" + dp + ")");
+  if (dbRunning && !prevState.dbHealth && dbHealthy) log("Webapp is healthy (pid=" + dp + ")");
 
   prevState = { gwRun: gwRunning, gwHealth: gwHealthy, dbRun: dbRunning, dbHealth: dbHealthy };
 
@@ -2201,6 +2891,7 @@ async function getStatus() {
   return {
     gateway:   { running: gwRunning, healthy: gwHealthy, pid: gp, port: GATEWAY_PORT, crash_loop: gatewayCrashLoop, version: HERMES_VERSION },
     dashboard: { running: dbRunning, healthy: dbHealthy, pid: dp, port: DASHBOARD_PORT },
+    webapp:    { running: dbRunning, healthy: dbHealthy, pid: dp, port: DASHBOARD_PORT, shared_gateway: true },
     lastLog,
   };
 }
@@ -2357,7 +3048,7 @@ async function handleFetch(req) {
   });
 
   // 需要令牌的变更操作（仅写操作，GET 不需要 token）
-  const writePaths = ["/api/start", "/api/stop", "/api/restart", "/api/dashboard/start", "/api/dashboard/stop", "/api/config", "/api/config/test", "/api/config/detect-format", "/api/hermes/update", "/api/logs/clear"];
+  const writePaths = ["/api/start", "/api/stop", "/api/restart", "/api/dashboard/start", "/api/dashboard/stop", "/api/dashboard/login", "/api/config", "/api/config/test", "/api/config/detect-format", "/api/hermes/update", "/api/logs/clear"];
   const isWrite = ["POST", "PUT", "DELETE"].includes(req.method);
   if (isWrite && (writePaths.includes(path) || path.startsWith("/api/channels/")) && !checkToken(req)) {
     return new Response(JSON.stringify({ error: "Unauthorized" }), {
@@ -2396,7 +3087,7 @@ async function handleFetch(req) {
     const monPid = process.pid;
     const readPid = (f) => { try { return Number(readFileSync(f,"utf8").trim()); } catch { return null; } };
     const gwPid = readPid(PID_GATEWAY);
-    const dbPid = readPid(PID_DASHBOARD);
+    const dbPid = gwPid;
     const isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
     const logDir = `${DATA_DIR}/logs`;
     const logFiles = [
@@ -2813,7 +3504,7 @@ async function handleFetch(req) {
           //   2. web 依赖 @hermes/shared(file: workspace 包)，须从仓库根按 workspace 装全
           //   3. 以 web_dist/index.html + assets/*.js 存在为成功判据：产物缺失时 Dashboard
           //      只会返回 HTML 壳，/assets/* 全部 404 → /chat 白屏（0.20 Git 版升级后的典型故障）
-          const WEB_DIST_DIR = `${HERMES_REPO_DIR}/hermes_cli/web_dist`;
+          const WEB_DIST_DIR = `${HERMES_REPO_DIR}/apps/desktop/dist-webapp`;
           const webDistOk = () => {
             try {
               if (!existsSync(`${WEB_DIST_DIR}/index.html`)) return false;
@@ -2828,14 +3519,14 @@ async function handleFetch(req) {
               log(`[更新] 构建 web 前端（npm 源：${registry}）...`);
               const code1 = await runStep([
                 "sh", "-c",
-                `cd "${HERMES_REPO_DIR}" && npm install --workspace web --include=dev --no-audit --no-fund --registry ${registry} 2>&1 && npm run -w web build`
+                webappBuildCommand(HERMES_REPO_DIR, registry)
               ], envWithNode);
               if (code1 === 0 && webDistOk()) {
                 webBuilt = true;
-                log(`[更新] web 构建成功（web_dist 产物已验证）`);
+                log(`[更新] Webapp 构建成功（dist-webapp 产物已验证）`);
                 // 同步到随包兜底目录（app/hermes-web-dist），作为 HERMES_WEB_DIST 兜底链的最新产物
                 try {
-                  const PKG_DIST = `${__dirname}/../hermes-web-dist`;
+                  const PKG_DIST = `${APP_DIR}/hermes-webapp-dist`;
                   const syncCode = await runStep(
                     ["sh", "-c", `rm -rf "${PKG_DIST}" && cp -r "${WEB_DIST_DIR}" "${PKG_DIST}"`],
                     envWithNode
@@ -2856,7 +3547,7 @@ async function handleFetch(req) {
             }
           }
           if (!webBuilt) {
-            log(`[更新] ⚠️ web 现场构建失败：Dashboard /chat 将因 /assets 资源缺失而白屏，请在更新页点「重建前端」修复`);
+            log(`[更新] Webapp 源码构建失败，继续使用随包前端；升级至新版 FPK 可确保前后端版本一致。`);
           }
           
           // 3.2: ui-tui 组件（/chat 页面 TUI）
@@ -2962,7 +3653,7 @@ async function handleFetch(req) {
       });
     }
     const REPO_DIR = `${DATA_DIR}/hermes-repo`;
-    if (!existsSync(`${REPO_DIR}/web/package.json`)) {
+    if (!existsSync(`${REPO_DIR}/apps/desktop/package.json`)) {
       return new Response(JSON.stringify({ error: "hermes-repo 不存在（尚未执行过 Git 版更新），请先在更新页执行完整更新" }), {
         status: 400, headers: jsonHeaders(),
       });
@@ -3014,7 +3705,7 @@ async function handleFetch(req) {
 
     (async () => {
       try {
-        const DIST = `${REPO_DIR}/hermes_cli/web_dist`;
+        const DIST = `${REPO_DIR}/apps/desktop/dist-webapp`;
         const distOk = () => {
           try {
             if (!existsSync(`${DIST}/index.html`)) return false;
@@ -3030,7 +3721,7 @@ async function handleFetch(req) {
           rebuildWebOutput.push(`>>> npm install + build（源: ${registry}）...`);
           const code = await runBuildStep([
             "sh", "-c",
-            `cd "${REPO_DIR}" && npm install --workspace web --include=dev --no-audit --no-fund --registry ${registry} 2>&1 && npm run -w web build`
+            webappBuildCommand(REPO_DIR, registry)
           ]);
           if (code === 0 && distOk()) {
             ok = true;
@@ -3043,7 +3734,7 @@ async function handleFetch(req) {
 
         // 把版本严格匹配的产物同步到随包兜底目录（app/hermes-web-dist），
         // 以后即使 hermes-repo 被清，dashboard 仍能出页面（HERMES_WEB_DIST 兜底链）
-        const PKG_DIST = `${__dirname}/../hermes-web-dist`;
+        const PKG_DIST = `${APP_DIR}/hermes-webapp-dist`;
         const syncCode = await runBuildStep([
           "sh", "-c", `rm -rf "${PKG_DIST}" && cp -r "${DIST}" "${PKG_DIST}"`
         ]);
@@ -3053,14 +3744,9 @@ async function handleFetch(req) {
           log(`[重建前端] 同步随包兜底目录失败（不影响本次生效）exit=${syncCode}`);
         }
 
-        // 重启 Dashboard 使其加载新静态资源（web_server 对 index.html 有令牌注入等处理，重启最稳）
-        const dbPid = readPid(PID_DASHBOARD);
-        if (dbPid) {
-          rebuildWebOutput.push(">>> 重启 Dashboard 以加载新前端...");
-          await stopPid(PID_DASHBOARD);
-          await new Promise(r => setTimeout(r, 800));
-          spawnDashboard();
-          log(`[重建前端] Dashboard 已重启 (old pid=${dbPid})`);
+        if (readPid(PID_GATEWAY)) {
+          rebuildWebOutput.push(">>> 重启 Gateway 以加载新 Webapp 前端...");
+          await restartGatewayForDashboard();
         }
         rebuildWebExitCode = 0;
         rebuildWebState = "done";
@@ -3074,7 +3760,7 @@ async function handleFetch(req) {
       }
     })();
 
-    return new Response(JSON.stringify({ ok: true, message: "开始重建 Dashboard 前端..." }), {
+    return new Response(JSON.stringify({ ok: true, message: "开始重建 Webapp 前端..." }), {
       headers: { "Content-Type": "application/json" },
     });
   }
@@ -3149,6 +3835,10 @@ async function handleFetch(req) {
   }
 
   // Dashboard 独立启停
+  if (path === "/api/dashboard/login" && req.method === "POST") {
+    return handleDashboardLogin(req);
+  }
+
   if (path === "/api/dashboard/start" && req.method === "POST") {
     return handleDashboardStart(jsonHeaders);
   }
@@ -4011,6 +4701,21 @@ process.on("unhandledRejection", (err) => {
 export function handleServe(req, server) {
   const url = new URL(req.url);
   const wsPath = url.pathname.replace(/^\/app\/[^/]+/, "") || "/";
+  // 外部语音设备 WebSocket：/api/voice/ws 或 /proxy/gateway/v1/voice/ws
+  if (wsPath === "/api/voice/ws" || wsPath === "/proxy/gateway/v1/voice/ws") {
+    const auth = req.headers.get("authorization") || "";
+    const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+    const token = url.searchParams.get("token") || bearer;
+    if (MONITOR_TOKEN && token !== MONITOR_TOKEN) {
+      return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+    }
+    const sessionId = normalizeVoiceText(url.searchParams.get("session_id"));
+    const upgraded = server.upgrade(req, {
+      data: { type: "voice-socket", sessionId, audio: null, queue: Promise.resolve(), currentAbort: null },
+    });
+    if (!upgraded) return new Response("WebSocket upgrade failed", { status: 500 });
+    return;
+  }
   // WebSocket 升级：/api/chat/ws?session_id=xxx&token=xxx
   if (wsPath === "/api/chat/ws") {
     const token = url.searchParams.get("token") || "";

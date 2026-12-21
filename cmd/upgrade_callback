@@ -215,12 +215,12 @@ BUNDLED_TUI="${APP_DIR}/config/bootstrap/tui/entry.js"
 if [ -f "${BUNDLED_TUI}" ]; then
     DATA_TUI="${DATA_DIR}/tui/dist/entry.js"
     mkdir -p "$(dirname "${DATA_TUI}")"
-    cp "${BUNDLED_TUI}" "${DATA_TUI}"
+    cp -R "${APP_DIR}/config/bootstrap/tui/." "$(dirname "${DATA_TUI}")/"
 
     HERMES_CLI_DIR=$("${VENV_DIR}/bin/python3" -c "import hermes_cli,os;print(os.path.dirname(hermes_cli.__file__))" 2>/dev/null || true)
     if [ -n "${HERMES_CLI_DIR}" ] && [ -d "${HERMES_CLI_DIR}" ]; then
         mkdir -p "${HERMES_CLI_DIR}/tui_dist"
-        cp "${BUNDLED_TUI}" "${HERMES_CLI_DIR}/tui_dist/entry.js"
+        cp -R "${APP_DIR}/config/bootstrap/tui/." "${HERMES_CLI_DIR}/tui_dist/"
     fi
     log_msg "bundled TUI deployed: ${DATA_TUI}"
 fi

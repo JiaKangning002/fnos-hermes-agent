@@ -184,7 +184,7 @@ function serve(config) {
     const data = pendingData.get(request);
     pendingData.delete(request);
 
-    if (pathname === "/api/chat/ws") {
+    if (pathname === "/api/chat/ws" || pathname === "/api/voice/ws" || pathname === "/proxy/gateway/v1/voice/ws") {
       if (!data) { socket.destroy(new Error("No upgrade data")); return; }
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.data = data;
@@ -195,7 +195,10 @@ function serve(config) {
 
     if (pathname.startsWith("/proxy/dashboard/api/ws") ||
         pathname.startsWith("/proxy/dashboard/api/events") ||
-        pathname.startsWith("/proxy/dashboard/api/pty")) {
+        pathname.startsWith("/proxy/dashboard/api/pty") ||
+        pathname === "/proxy/dashboard/api/host-terminal" ||
+        pathname === "/proxy/dashboard/api/audio/speak-stream" ||
+        pathname === "/proxy/dashboard/api/audio/transcribe-stream") {
       if (!data) {
         // 此时没有代理目标，不能拿 targetUrl: null 去创建注定会崩溃的连接——
         // 走到这里通常意味着 config.fetch() 里判定 dashboard 未运行、

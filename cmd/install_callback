@@ -275,8 +275,8 @@ ensure_tui_bundle() {
 
     if [ -f "${BUNDLED_ENTRY}" ]; then
         mkdir -p "$(dirname "${ENTRY}")" "$(dirname "${DATA_ENTRY}")"
-        cp "${BUNDLED_ENTRY}" "${ENTRY}"
-        cp "${BUNDLED_ENTRY}" "${DATA_ENTRY}"
+        cp -R "${APP_DIR}/config/bootstrap/tui/." "$(dirname "${ENTRY}")/"
+        cp -R "${APP_DIR}/config/bootstrap/tui/." "$(dirname "${DATA_ENTRY}")/"
         log_msg "bundled TUI deployed: ${DATA_ENTRY}"
         return 0
     fi

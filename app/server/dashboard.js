@@ -1,4 +1,4 @@
-// Dashboard 集成模块 — 集中承载 monitor.js 中所有 Dashboard 专属逻辑：
+// Gateway Webapp 集成模块（保留 Dashboard 导出名和代理地址兼容旧入口）：
 //   端口常量 / 进程启停(spawn 参数) / 健康探测 / HTTP 反代(前缀改写 + 注入脚本)
 //   / WS 反代(升级路由 + open/message/close 分支 + 反代加固：重连/心跳/缓冲)
 //
@@ -7,7 +7,9 @@
 //                   stopPid, spawnHermes, restartGateway })
 // 共用基础设施（端口探测 / 进程管理 / 日志 / PID 读写）保留在 monitor.js，
 // 由上面的依赖注入传入，本模块不复制实现；Dashboard 相关问题只需修改本文件。
-import { spawn, WebSocketClient } from "./node-adapter.js";
+import { WebSocketClient } from "./node-adapter.js";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 // ─── Dashboard 端口常量（monitor.js 的 gateway/dashboard 联合端口决策会引用） ───
 export const DEFAULT_DASHBOARD_PORT = 9119;
@@ -19,12 +21,14 @@ let D = {
   port: DEFAULT_DASHBOARD_PORT,   // 解析后的 Dashboard 端口
   gatewayPort: 0,                 // 网关端口（反代层网关重启收尾判定用）
   basePath: "",                   // BASE_PATH（fnOS 反代前缀）
-  pidFile: "",                    // dashboard.pid 路径
+  pidFile: "",                    // Gateway 的 PID 文件（Webapp 同进程）
   log: () => {},
   readPid: () => null,
   stopPid: async () => {},
   spawnHermes: () => ({ ok: false }),
   restartGateway: async () => ({ ok: false, error: "not_configured" }),
+  dataDir: "",
+  mintLoginTicket: null,
 };
 
 export function initDashboard(deps) {
@@ -37,7 +41,7 @@ export function getDashboardPort() {
 
 // ─── 进程启停 ───────────────────────────────────────────────────────
 export function spawnDashboard() {
-  return D.spawnHermes("dashboard", D.pidFile, ["dashboard", "--host", DASHBOARD_BIND, "--port", String(D.port), "--no-open", "--insecure"]);
+  return D.spawnHermes("gateway", D.pidFile, ["gateway", "run"]);
 }
 
 // POST /api/dashboard/start
@@ -46,24 +50,73 @@ export function handleDashboardStart(jsonHeaders) {
   return new Response(JSON.stringify({ dashboard: r }), { headers: jsonHeaders() });
 }
 
+async function mintDashboardLoginTicket() {
+  if (D.mintLoginTicket) return D.mintLoginTicket();
+  const script = fileURLToPath(new URL("./dashboard-login.py", import.meta.url));
+  return new Promise((resolve, reject) => {
+    execFile(`${D.dataDir}/venv/bin/python3`, [script, String(D.port), String(D.readPid(D.pidFile))], {
+      env: { ...process.env, HOME: D.dataDir, HERMES_HOME: D.dataDir },
+      timeout: 12000,
+      maxBuffer: 65536,
+    }, (error, stdout) => {
+      if (error) return reject(new Error("Webapp 登录票据暂不可用，请重启服务后重试。"));
+      try { resolve(JSON.parse(stdout).ticket); } catch { reject(new Error("Webapp 登录响应无效。")); }
+    });
+  });
+}
+
+const dashboardLoginTickets = new Map();
+const dashboardBrowserOrigins = new Set();
+
+function dashboardRequestOrigin(req) {
+  const value = req?.headers.get("origin") || "";
+  try {
+    const origin = new URL(value);
+    return ["http:", "https:"].includes(origin.protocol) && origin.origin === value ? value : "";
+  } catch { return ""; }
+}
+
+// Called only after Monitor's write-token check. The authenticated browser's
+// Origin remains stable even when fnOS rewrites Host or removes its port.
+export async function handleDashboardLogin(req) {
+  const headers = { "Content-Type": "application/json", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" };
+  const origin = dashboardRequestOrigin(req);
+  if (!origin) {
+    return new Response(JSON.stringify({ error: "请从 fnOS 控制面板打开 Webapp。" }), { status: 403, headers });
+  }
+  if (!D.readPid(D.pidFile)) {
+    return new Response(JSON.stringify({ error: "请先启动服务。" }), { status: 503, headers });
+  }
+  try {
+    const ticket = await mintDashboardLoginTicket();
+    if (typeof ticket !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(ticket)) {
+      throw new Error("Webapp 登录票据无效。");
+    }
+    const now = Date.now();
+    for (const [key, entry] of dashboardLoginTickets) {
+      if (entry.expires <= now) dashboardLoginTickets.delete(key);
+    }
+    dashboardLoginTickets.set(ticket, { origin, expires: now + 30000 });
+    dashboardBrowserOrigins.add(origin);
+    const url = `${D.basePath || ""}/proxy/dashboard/webapp/launch#ticket=${encodeURIComponent(ticket)}`;
+    return new Response(JSON.stringify({ url }), { headers });
+  } catch (error) {
+    return new Response(JSON.stringify({ error: error.message }), { status: 502, headers });
+  }
+}
+
 // POST /api/dashboard/stop
 export async function handleDashboardStop(jsonHeaders) {
-  const dbAlive = D.readPid(D.pidFile);
-  await D.stopPid(D.pidFile);
-  // 强制杀掉残留的 dashboard 进程（PID 文件可能已失效）
-  try {
-    const proc = spawn(["pkill", "-SIGKILL", "-f", "hermes-agent.*dashboard"]);
-    await proc.exited;
-  } catch {}
-  if (dbAlive) D.log("Dashboard stopped (pid=" + dbAlive + ")");
-  return new Response(JSON.stringify({ ok: true }), { headers: jsonHeaders() });
+  return new Response(JSON.stringify({
+    ok: false, error: "Webapp 随 Gateway 运行，请使用服务控制中的停止按钮。",
+  }), { status: 409, headers: jsonHeaders() });
 }
 
 // ─── 健康探测（getStatus 在 PID 存活时调用） ─────────────────────────
 export async function checkDashboardHealth() {
   try {
     const r = await fetch(`http://${DASHBOARD_BIND}:${D.port}/`, {
-      signal: AbortSignal.timeout(300),
+      signal: AbortSignal.timeout(1000),
     });
     return r.ok;
   } catch { return false; }
@@ -79,7 +132,7 @@ export function handleDashboardHttp(req, path) {
 
   // Dashboard 未运行时直接返回 503，不进入 proxy 避免打错误日志
   if (!D.readPid(D.pidFile)) {
-    return new Response(JSON.stringify({ error: "Dashboard is not running" }), {
+    return new Response(JSON.stringify({ error: "Webapp is not running" }), {
       status: 503,
       headers: { "Content-Type": "application/json" },
     });
@@ -154,6 +207,27 @@ async function proxyDashboard(req) {
   try {
     const headers = new Headers(req.headers);
     headers.delete("host");
+    for (const name of ["forwarded", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-for"]) {
+      headers.delete(name);
+    }
+    headers.set("x-forwarded-prefix", prefix);
+    // Preserve same-origin browser requests across the public -> loopback hop.
+    if (req.headers.has("origin") || (subPath === "/webapp/window-session" && req.method === "POST")) {
+      if (!isDashboardSameOrigin(req)) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      headers.set("origin", `http://${DASHBOARD_BIND}:${D.port}`);
+    }
+    if (subPath === "/webapp/window-session" && req.method === "POST") {
+      const ticket = req.headers.get("x-hermes-window-ticket") || "";
+      const entry = dashboardLoginTickets.get(ticket);
+      if (!entry || entry.expires <= Date.now() || entry.origin !== dashboardRequestOrigin(req)) {
+        return new Response(JSON.stringify({ error: "登录链接已失效，请从 fnOS 控制面板重新打开 Webapp。" }), {
+          status: 403, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        });
+      }
+      dashboardLoginTickets.delete(ticket);
+    }
     const hasReqBody = req.method !== "GET" && req.method !== "HEAD";
     const upstream = await fetch(target, {
       method:  req.method,
@@ -161,7 +235,19 @@ async function proxyDashboard(req) {
       body:    hasReqBody ? req.body : undefined,
       duplex:  hasReqBody ? "half" : undefined,
       signal:  AbortSignal.timeout(10000),
+      redirect: "manual",
     });
+    // Official Dashboard child windows mint their own ticket through an
+    // authenticated upstream API. Bind those successful tickets as well.
+    if (subPath === "/api/webapp/window-ticket" && req.method === "POST" && upstream.ok) {
+      const origin = dashboardRequestOrigin(req);
+      if (origin) {
+        const payload = await upstream.clone().json();
+        if (typeof payload.ticket === "string" && /^[A-Za-z0-9_-]{43}$/.test(payload.ticket)) {
+          dashboardLoginTickets.set(payload.ticket, { origin, expires: Date.now() + 30000 });
+        }
+      }
+    }
 
     const respHeaders = new Headers(upstream.headers);
 
@@ -171,7 +257,9 @@ async function proxyDashboard(req) {
       if (loc) {
         try {
           const abs = new URL(loc, target);
-          respHeaders.set("location", prefix + abs.pathname + abs.search);
+          if (abs.origin === new URL(target).origin) {
+            respHeaders.set("location", prefix + abs.pathname + abs.search + abs.hash);
+          }
         } catch {}
       }
       return new Response(upstream.body, { status: upstream.status, headers: respHeaders });
@@ -182,7 +270,8 @@ async function proxyDashboard(req) {
     // ── CSS 响应：改写 url(/...) 加前缀，让字体等 url() 引用能正确路由 ──
     if (contentType.includes("text/css") || subPath.endsWith(".css")) {
       let css = await upstream.text();
-      css = css.replace(/url\((\/[^)'"]+)\)/g, `url(${prefix}$1)`);
+      css = css.replace(/url\((\/[^)'"]+)\)/g,
+        (whole, path) => path.startsWith(prefix + "/") ? whole : `url(${prefix}${path})`);
       respHeaders.delete("content-length");
       return new Response(css, { status: upstream.status, headers: respHeaders });
     }
@@ -190,6 +279,14 @@ async function proxyDashboard(req) {
     // ── HTML 响应：注入 <base> + 路径改写脚本 ──
     if (contentType.includes("text/html")) {
       let html = await upstream.text();
+      // Modern Hermes serves its own prefix-aware router and nonce-protected
+      // launch page. Preserve both rather than injecting the legacy router.
+      if (subPath === "/webapp/launch" || subPath === "/webapp/window" ||
+          html.includes("window.__HERMES_BASE_PATH__=")) {
+        respHeaders.delete("content-length");
+        respHeaders.delete("content-encoding");
+        return new Response(html, { status: upstream.status, headers: respHeaders });
+      }
 
       // <base> 处理相对路径（CSS url()、相对 src 等）—— 多模式兼容
       if (!/<base\s[^>]*>/i.test(html)) {
@@ -474,7 +571,7 @@ async function proxyDashboard(req) {
     // 连接拒绝/Dashboard 未就绪属正常现象（启动期间），仅非预期错误才记录
     const msg = e?.message || '';
     if (msg && !/connect|refused|abort|ECONN/i.test(msg)) D.log(`proxy error: ${msg}`);
-    return new Response(JSON.stringify({ error: "Dashboard unavailable" }), {
+    return new Response(JSON.stringify({ error: "Webapp unavailable" }), {
       status:  502,
       headers: { "Content-Type": "application/json" },
     });
@@ -484,29 +581,43 @@ async function proxyDashboard(req) {
 // ─── WS 反代 ────────────────────────────────────────────────────────
 // Dashboard WebSocket 反代路径：/proxy/dashboard/api/(ws|events|pty)
 export function matchDashboardWsPath(wsPath) {
-  return wsPath.startsWith("/proxy/dashboard/api/ws") ||
-         wsPath.startsWith("/proxy/dashboard/api/events") ||
-         wsPath.startsWith("/proxy/dashboard/api/pty");
+  return /^\/proxy\/dashboard\/api\/(?:ws|events|pty|console|pub|host-terminal|display\/ws|audio\/(?:speak-stream|transcribe-stream))$/.test(wsPath) ||
+         /^\/proxy\/dashboard\/api\/(?:relay|plugins)\/[^/]+\//.test(wsPath);
+}
+
+function isDashboardSameOrigin(req) {
+  const value = dashboardRequestOrigin(req);
+  if (!value) return false;
+  if (dashboardBrowserOrigins.has(value)) return true;
+  try {
+    const origin = new URL(value);
+    return ["http:", "https:"].includes(origin.protocol) &&
+      origin.origin === value && origin.host === req.headers.get("host");
+  } catch { return false; }
 }
 
 // WS 升级路由：未运行 503 / 升级失败 500 / 升级成功返回 undefined
 export function upgradeDashboardWs(req, server, wsPath, url) {
+  if (req.headers.has("origin") && !isDashboardSameOrigin(req)) {
+    return new Response("Forbidden", { status: 403 });
+  }
   if (!D.readPid(D.pidFile)) {
-    return new Response(JSON.stringify({ error: "Dashboard is not running" }), {
+    return new Response(JSON.stringify({ error: "Webapp is not running" }), {
       status: 503,
       headers: { "Content-Type": "application/json" },
     });
   }
   const subPath = wsPath.replace(/^\/proxy\/dashboard/, "");
   const targetUrl = `ws://${DASHBOARD_BIND}:${D.port}${subPath}${url.search}`;
-  const upgraded = server.upgrade(req, { data: { type: "dashboard-proxy", targetUrl } });
+  const protocols = (req.headers.get("sec-websocket-protocol") || "").split(",").map(p => p.trim()).filter(Boolean);
+  const upgraded = server.upgrade(req, { data: { type: "dashboard-proxy", targetUrl, protocols } });
   if (!upgraded) return new Response("WebSocket upgrade failed", { status: 500 });
   return;
 }
 
 // wsHandler.open 的 dashboard-proxy 分支
 export function handleDashboardWsOpen(ws) {
-  const { targetUrl } = ws.data;
+  const { targetUrl, protocols = [] } = ws.data;
   if (!targetUrl) {
     // 防御性兜底：正常情况下 node-adapter.js 已经不会再产出没有
     // targetUrl 的连接了，这里只是避免万一出现该情况时直接把 null
@@ -520,9 +631,9 @@ export function handleDashboardWsOpen(ws) {
   // 加固接入：上游断线重连（4409 静默重挂 / 异常码指数退避）、
   // 双向 30s 心跳、重连窗口内浏览器消息缓冲；message()/close()
   // 分支照旧读 ws.data.upstream，无需感知重连过程
-  wrapDashboardProxy(ws, () => new WebSocketClient(targetUrl, {
+  wrapDashboardProxy(ws, () => new WebSocketClient(targetUrl, protocols, {
     // 显式传 Host header 匹配上游 loopback 校验（_is_accepted_host）
-    headers: { "Host": `${DASHBOARD_BIND}:${D.port}` },
+    headers: { "Host": `${DASHBOARD_BIND}:${D.port}`, "Origin": `http://${DASHBOARD_BIND}:${D.port}` },
   }), { log: D.log });
 }
 

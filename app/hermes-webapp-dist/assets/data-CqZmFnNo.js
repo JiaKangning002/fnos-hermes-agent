@@ -1,0 +1,1 @@
+import{Gi as e,Yi as t}from"./storage-DaG_O04D.js";var n=e=>[`agent-settings`,e.connectionId??``,e.profile];function r(n){return t({...e(n),path:`/api/cron/jobs?profile=${encodeURIComponent(n.profile)}`})}function i(n){return t({...e(n),path:`/api/messaging/platforms?profile=${encodeURIComponent(n.profile)}`})}export{i as n,r,n as t};
